@@ -1,0 +1,431 @@
+//! File access stays inside a single directory. The index contains paths only.
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use percent_encoding::percent_decode_str;
+use tempfile::NamedTempFile;
+
+pub struct Vault {
+    pub root: PathBuf,
+    pub files: Vec<PathBuf>,
+}
+
+pub struct Note {
+    pub path: PathBuf,
+    pub text: String,
+    original: blake3::Hash,
+    bom: bool,
+    crlf: bool,
+}
+
+impl Note {
+    fn from_disk(path: &Path, raw: String) -> Self {
+        let original = blake3::hash(raw.as_bytes());
+        let bom = raw.starts_with('\u{feff}');
+        let crlf = raw.contains("\r\n")
+            && raw
+                .match_indices('\n')
+                .all(|(i, _)| raw[..i].ends_with('\r'));
+        let mut text = raw;
+        if bom {
+            text.remove(0);
+        }
+        if crlf {
+            text = text.replace("\r\n", "\n");
+        }
+        Self {
+            path: path.to_owned(),
+            text,
+            original,
+            bom,
+            crlf,
+        }
+    }
+
+    fn bytes(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        let mut data = if self.crlf {
+            Cow::Owned(self.text.replace('\n', "\r\n"))
+        } else {
+            Cow::Borrowed(self.text.as_str())
+        };
+        if self.bom {
+            data.to_mut().insert(0, '\u{feff}');
+        }
+        data
+    }
+}
+
+pub fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+pub fn title(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_stem().unwrap_or_default().to_string_lossy()
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn check_entry(path: &Path, directory: bool) -> io::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if (directory && kind.is_dir()) || (!directory && kind.is_file()) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "Unexpected file type or symlink at {}",
+            path.display()
+        )))
+    }
+}
+
+impl Vault {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let mut vault = Self {
+            root: root.canonicalize()?,
+            files: Vec::new(),
+        };
+        vault.refresh()?;
+        Ok(vault)
+    }
+
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let mut files = Vec::new();
+        let mut dirs = vec![PathBuf::new()];
+        while let Some(dir) = dirs.pop() {
+            let absolute = self.root.join(&dir);
+            check_entry(&absolute, true)?;
+            for entry in fs::read_dir(absolute)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                let relative = dir.join(name);
+                if kind.is_dir() {
+                    dirs.push(relative);
+                } else if kind.is_file() && is_markdown(&relative) {
+                    files.push(relative);
+                }
+            }
+        }
+        files.sort_unstable();
+        self.files = files;
+        Ok(())
+    }
+
+    // Recheck path components on every read and write, even for indexed paths.
+    // A folder could have been replaced by a symlink since the last refresh.
+    fn checked_path(&self, path: &Path, create: bool) -> io::Result<PathBuf> {
+        if !is_markdown(path) || !path.components().all(|c|
+            matches!(c, Component::Normal(name) if !name.as_encoded_bytes().starts_with(b"."))) {
+            return Err(invalid("Choose a Markdown file inside this vault."));
+        }
+        check_entry(&self.root, true)?;
+        let mut absolute = self.root.clone();
+        for dir in path.parent().unwrap_or(Path::new("")).components() {
+            absolute.push(dir);
+            if create && !absolute.try_exists()? {
+                fs::create_dir(&absolute)?;
+            }
+            check_entry(&absolute, true)?;
+        }
+        absolute.push(
+            path.file_name()
+                .ok_or_else(|| invalid("Missing note name."))?,
+        );
+        if !create {
+            check_entry(&absolute, false)?;
+        }
+        Ok(absolute)
+    }
+
+    pub fn read(&self, path: &Path) -> io::Result<Note> {
+        let absolute = self.checked_path(path, false)?;
+        Ok(Note::from_disk(path, fs::read_to_string(absolute)?))
+    }
+
+    pub fn create(&mut self, name: &str, content: Option<&str>) -> io::Result<Note> {
+        let name = name.trim();
+        if name.split('/').any(|s| {
+            s.trim().is_empty()
+                || s.starts_with('.')
+                || s.ends_with(['.', ' '])
+                || s.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                || s.chars().any(char::is_control)
+        }) {
+            return Err(invalid(
+                "Use a name like Ideas or Projects/Ideas without special characters.",
+            ));
+        }
+        let mut path = PathBuf::from(name);
+        if !is_markdown(&path) {
+            path.add_extension("md");
+        }
+        let absolute = self.checked_path(&path, true)?;
+        let mut file = File::create_new(absolute)?;
+        let raw = content
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("# {}\n\n", title(&path)));
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        if let Err(index) = self.files.binary_search(&path) {
+            self.files.insert(index, path.clone());
+        }
+        Ok(Note::from_disk(&path, raw))
+    }
+
+    pub fn save(&self, note: &mut Note) -> io::Result<()> {
+        let absolute = self.checked_path(&note.path, false)?;
+        let mut original = File::open(&absolute)?;
+        let permissions = original.metadata()?.permissions();
+        if permissions.readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "This file is read-only.",
+            ));
+        }
+        let mut hash = blake3::Hasher::new();
+        io::copy(&mut original, &mut hash)?;
+        if hash.finalize() != note.original {
+            return Err(io::Error::other(
+                "The file changed on disk. Save a copy or reload the disk version.",
+            ));
+        }
+        drop(original);
+
+        let data = note.bytes();
+        let mut temp = NamedTempFile::new_in(absolute.parent().expect("validated file path"))?;
+        temp.write_all(data.as_bytes())?;
+        temp.as_file().set_permissions(permissions)?;
+        temp.as_file().sync_all()?;
+        temp.persist(absolute)?;
+        note.original = blake3::hash(data.as_bytes());
+        Ok(())
+    }
+
+    pub fn resolve(&self, source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
+        let target = target.split('#').next().unwrap_or_default().trim();
+        let decoded = percent_decode_str(target)
+            .decode_utf8()
+            .map_err(|_| invalid("The link contains invalid UTF-8."))?;
+        let target = if wiki { target } else { &decoded };
+        if target.is_empty() || target.contains([':', '\\', '\0']) || target.starts_with('/') {
+            return Err(invalid("Only local notes inside this vault can be opened."));
+        }
+        let mut relative = source.parent().unwrap_or(Path::new("")).to_owned();
+        for part in Path::new(target).components() {
+            match part {
+                Component::Normal(name) if !name.as_encoded_bytes().starts_with(b".") => {
+                    relative.push(name)
+                }
+                Component::CurDir => {}
+                Component::ParentDir if relative.pop() => {}
+                _ => {
+                    return Err(invalid(
+                        "This link leaves the vault or points to a hidden file.",
+                    ));
+                }
+            }
+        }
+
+        let lookup = |candidate: &Path| {
+            if is_markdown(candidate) {
+                self.files
+                    .binary_search_by(|p| p.as_path().cmp(candidate))
+                    .ok()
+                    .map(|index| &self.files[index])
+            } else {
+                ["md", "markdown"].iter().find_map(|ext| {
+                    self.files
+                        .binary_search(&candidate.with_added_extension(ext))
+                        .ok()
+                        .map(|index| &self.files[index])
+                })
+            }
+        };
+        if let Some(path) = lookup(&relative) {
+            return Ok(path.clone());
+        }
+        if wiki {
+            let path = Path::new(target);
+            if let Some(found) = lookup(path) {
+                return Ok(found.clone());
+            }
+            if path.components().count() == 1 {
+                let mut matching = self.files.iter().filter(|file| {
+                    if is_markdown(path) {
+                        file.file_name() == path.file_name()
+                    } else {
+                        file.file_stem() == path.file_name()
+                    }
+                });
+                if let Some(found) = matching.next() {
+                    if matching.next().is_some() {
+                        return Err(invalid(format!(
+                            "Several notes match “{target}”. Include a folder in the link."
+                        )));
+                    }
+                    return Ok(found.clone());
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No note found for “{target}”."),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_is_lazy_and_filters_unrelated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "Hello.MD",
+            ".hidden.md",
+            "README",
+            "note.markdown",
+            "pic.png",
+        ] {
+            fs::write(dir.path().join(name), [0xff]).unwrap();
+        }
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/Secret.md"), "").unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            vault.files,
+            [Path::new("Hello.MD"), Path::new("note.markdown")]
+        );
+        assert!(vault.read(&vault.files[0]).is_err());
+    }
+
+    #[test]
+    fn creates_without_overwriting_and_preserves_disk_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path()).unwrap();
+        let path = Path::new("旅/Idea.md");
+        let original = "\u{feff}# Idea\r\n\r\n";
+        vault.create("旅/Idea", Some(original)).unwrap();
+        assert!(vault.create("旅/Idea.md", None).is_err());
+        assert_eq!(vault.files, [path]);
+        let mut note = vault.read(path).unwrap();
+        assert_eq!(note.text, "# Idea\n\n");
+        note.text.push_str("日\n");
+        vault.save(&mut note).unwrap();
+        vault.save(&mut note).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(path)).unwrap(),
+            format!("{original}日\r\n")
+        );
+        assert_eq!(fs::read_dir(dir.path().join("旅")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn detects_edits_and_deletions_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path()).unwrap();
+        let mut note = vault.create("Note", Some("first")).unwrap();
+        note.text = "draft".to_owned();
+        let path = dir.path().join("Note.md");
+        fs::write(&path, "other").unwrap();
+        assert!(vault.save(&mut note).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+        fs::remove_file(&path).unwrap();
+        assert!(vault.save(&mut note).is_err());
+        assert!(!path.exists());
+        assert_eq!(note.text, "draft");
+    }
+
+    #[test]
+    fn links_are_local_and_prefer_sibling_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path()).unwrap();
+        for name in [
+            "Index",
+            "Doc/Index",
+            "Doc/Next up",
+            "Work/A",
+            "Side/A",
+            "Side/B.markdown",
+        ] {
+            vault.create(name, None).unwrap();
+        }
+        let source = Path::new("Doc/Start.md");
+        for (link, wiki, expected) in [
+            ("Index", true, "Doc/Index.md"),
+            ("Next%20up.md#part", false, "Doc/Next up.md"),
+            ("../Index.md", false, "Index.md"),
+            ("Side/A", true, "Side/A.md"),
+            ("B", true, "Side/B.markdown"),
+        ] {
+            assert_eq!(
+                vault.resolve(source, link, wiki).unwrap(),
+                Path::new(expected)
+            );
+        }
+        for link in [
+            "A",
+            "none",
+            "../../Index",
+            "/Index.md",
+            "https://site",
+            "C:\\Index",
+        ] {
+            assert!(vault.resolve(source, link, true).is_err(), "{link}");
+        }
+        assert!(vault.resolve(source, "B", false).is_err());
+        assert!(
+            vault
+                .resolve(source, "%2e%2e/%2e%2e/Index.md", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn creation_cannot_leave_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path()).unwrap();
+        for name in [
+            "",
+            ".",
+            "../No",
+            "a/../x",
+            ".git/config",
+            "/x",
+            "C:\\x",
+            "a//b",
+        ] {
+            assert!(vault.create(name, None).is_err(), "{name}");
+        }
+        assert!(vault.files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_skipped_and_rechecked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path()).unwrap();
+        let mut note = vault.create("Notes/file", None).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("file.md"), "outside").unwrap();
+        fs::rename(dir.path().join("Notes"), dir.path().join("Moved")).unwrap();
+        symlink(outside.path(), dir.path().join("Notes")).unwrap();
+        assert!(vault.read(&note.path).is_err());
+        assert!(vault.save(&mut note).is_err());
+        assert!(vault.create("Notes/New", None).is_err());
+        vault.refresh().unwrap();
+        assert_eq!(vault.files, [Path::new("Moved/file.md")]);
+    }
+}
