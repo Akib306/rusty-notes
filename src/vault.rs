@@ -57,6 +57,17 @@ impl Note {
         }
         data
     }
+
+    fn check_original(&self, mut file: File) -> io::Result<()> {
+        let mut hash = blake3::Hasher::new();
+        io::copy(&mut file, &mut hash)?;
+        if hash.finalize() != self.original {
+            return Err(io::Error::other(
+                "The file changed on disk. Save a copy or reload the disk version.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -71,6 +82,53 @@ pub fn title(path: &Path) -> std::borrow::Cow<'_, str> {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && !name.chars().any(char::is_control)
+}
+
+pub fn renamed_path(path: &Path, name: &str) -> io::Result<PathBuf> {
+    let name = name.trim();
+    if path.file_stem() == Some(name.as_ref()) {
+        return Ok(path.to_owned());
+    }
+    if !valid_name(name) {
+        return Err(invalid(
+            "Enter a file name without folders or special characters.",
+        ));
+    }
+    let mut next = path.with_file_name(name);
+    if !is_markdown(&next) {
+        next.add_extension(
+            path.extension()
+                .ok_or_else(|| invalid("Missing file extension."))?,
+        );
+    }
+    Ok(next)
+}
+
+// A separate existence check followed by fs::rename can overwrite a file
+// created between the two operations.
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    if let Err(error) = fs::remove_file(from) {
+        let _ = fs::remove_file(to);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn check_entry(path: &Path, directory: bool) -> io::Result<()> {
@@ -171,13 +229,7 @@ impl Vault {
 
     pub fn create(&mut self, name: &str, content: Option<&str>) -> io::Result<Note> {
         let name = name.trim();
-        if name.split('/').any(|s| {
-            s.trim().is_empty()
-                || s.starts_with('.')
-                || s.ends_with(['.', ' '])
-                || s.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
-                || s.chars().any(char::is_control)
-        }) {
+        if !name.split('/').all(valid_name) {
             return Err(invalid(
                 "Use a name like Ideas or Projects/Ideas without special characters.",
             ));
@@ -199,9 +251,34 @@ impl Vault {
         Ok(Note::from_disk(&path, raw))
     }
 
+    pub fn rename(&mut self, from: &Path, to: &Path, open: Option<&Note>) -> io::Result<()> {
+        if from.parent() != to.parent() || !is_markdown(to) {
+            return Err(invalid("Rename the file within its current folder."));
+        }
+        let source = self.checked_path(from, false)?;
+        let destination = self.checked_path(to, true)?;
+        if let Some(note) = open {
+            note.check_original(File::open(&source)?)?;
+        }
+        rename_new(&source, &destination).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                invalid("A file with that name already exists. Choose another name.")
+            } else {
+                error
+            }
+        })?;
+        if let Ok(index) = self.files.binary_search_by(|p| p.as_path().cmp(from)) {
+            self.files.remove(index);
+            if let Err(index) = self.files.binary_search_by(|p| p.as_path().cmp(to)) {
+                self.files.insert(index, to.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&self, note: &mut Note) -> io::Result<()> {
         let absolute = self.checked_path(&note.path, false)?;
-        let mut original = File::open(&absolute)?;
+        let original = File::open(&absolute)?;
         let permissions = original.metadata()?.permissions();
         if permissions.readonly() {
             return Err(io::Error::new(
@@ -209,14 +286,7 @@ impl Vault {
                 "This file is read-only.",
             ));
         }
-        let mut hash = blake3::Hasher::new();
-        io::copy(&mut original, &mut hash)?;
-        if hash.finalize() != note.original {
-            return Err(io::Error::other(
-                "The file changed on disk. Save a copy or reload the disk version.",
-            ));
-        }
-        drop(original);
+        note.check_original(original)?;
 
         let data = note.bytes();
         let mut temp = NamedTempFile::new_in(absolute.parent().expect("validated file path"))?;
@@ -503,6 +573,12 @@ mod tests {
         assert!(vault.read(&note.path).is_err());
         assert!(vault.save(&mut note).is_err());
         assert!(vault.create("Notes/New", None).is_err());
+        assert!(
+            vault
+                .rename(&note.path, Path::new("Notes/New.md"), None)
+                .is_err()
+        );
+        assert!(!outside.path().join("New.md").exists());
         vault.refresh().unwrap();
         assert_eq!(vault.files, [Path::new("Moved/file.md")]);
     }

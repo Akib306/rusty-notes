@@ -2780,6 +2780,7 @@ dependencies = [
  "percent-encoding",
  "pulldown-cmark",
  "rfd",
+ "rustix 1.1.7",
  "syntect",
  "tempfile",
 ]

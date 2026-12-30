@@ -34,12 +34,11 @@ pub fn configure(ctx: &Context) {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .insert(0, "Inter".into());
-    // Inter and Phosphor both include glyphs in Unicode's private use area.
-    // Keep icon lookup independent of the text fallback order.
-    egui_phosphor::add_font_bytes_as_family(
-        &mut fonts,
-        "phosphor",
-        egui_phosphor::Variant::Regular.font_bytes(),
+    // Icons are centered in their own boxes. The fallback-font baseline
+    // adjustment in egui_phosphor would shift them down beside Inter.
+    fonts.font_data.insert(
+        "phosphor".into(),
+        egui::FontData::from_static(egui_phosphor::Variant::Regular.font_bytes()).into(),
     );
     fonts.families.insert(
         egui::FontFamily::Name("phosphor".into()),
@@ -121,13 +120,23 @@ fn tool(ui: &mut Ui, glyph: &str, tip: impl Into<String>) -> Response {
 
 fn location_menu(
     response: &Response,
-    note: Option<&Path>,
+    path: Option<&Path>,
+    folder: bool,
     open: Option<usize>,
     action: &mut Option<Action>,
 ) {
     response.context_menu(|ui| {
         let p = colors(ui);
         ui.set_min_width(158.0);
+        if !folder
+            && let Some(path) = path
+            && ui
+                .button((symbol(icon::PENCIL_SIMPLE, 17.0, p.secondary), "Rename"))
+                .clicked()
+        {
+            *action = Some(Action::StartRename(Some(path.to_owned())));
+            ui.close();
+        }
         #[cfg(target_os = "macos")]
         if ui
             .button((
@@ -136,14 +145,14 @@ fn location_menu(
             ))
             .clicked()
         {
-            *action = Some(Action::Reveal(note.map(Path::to_owned)));
+            *action = Some(Action::Reveal(path.map(Path::to_owned)));
             ui.close();
         }
         if ui
             .button((symbol(icon::COPY, 17.0, p.secondary), "Copy Path"))
             .clicked()
         {
-            *action = Some(Action::CopyPath(note.map(Path::to_owned)));
+            *action = Some(Action::CopyPath(path.map(Path::to_owned)));
             ui.close();
         }
         if let Some(index) = open
@@ -341,7 +350,7 @@ pub fn document(
                 && let Some(tab) = ws.tabs.get_mut(ws.active)
             {
                 ScrollArea::vertical()
-                    .id_salt(("scroll", tab.key()))
+                    .id_salt(("scroll", tab.id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let margin = ((ui.available_width() - 710.0) / 2.0).max(26.0);
@@ -364,7 +373,7 @@ pub fn document(
                         if connected {
                             "Ready to write"
                         } else {
-                            "Open a vault"
+                            "Open a folder"
                         },
                         25.0,
                         p.ink,
@@ -382,7 +391,7 @@ pub fn document(
                     if connected && ui.add(primary(p, "New note")).clicked() {
                         *action = Some(Action::Prompt(Prompt::New));
                     }
-                    if ui.button("Open vault").clicked() {
+                    if ui.button("Open folder").clicked() {
                         *action = Some(Action::PickVault);
                     }
                 });

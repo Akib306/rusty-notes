@@ -2,14 +2,17 @@ use std::{
     borrow::Cow,
     io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
-use crate::vault::{Note, Vault, is_markdown};
+use crate::vault::{Note, Vault, is_markdown, renamed_path};
 
 pub const AUTOSAVE: Duration = Duration::from_millis(650);
 
 pub struct Tab {
+    /// Cursor, undo and scroll state follow the buffer across file renames.
+    pub id: u64,
     pub note: Note,
     // A separately opened file uses its own parent for saves, links and images.
     // It does not add its siblings to the selected vault.
@@ -24,7 +27,9 @@ pub struct Tab {
 
 impl Tab {
     fn new(note: Note) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             words: note.text.split_whitespace().count(),
             note,
             external: None,
@@ -35,8 +40,7 @@ impl Tab {
         }
     }
 
-    /// Relative paths identify vault notes. Outside files use their full path
-    /// so identically named notes never share cursors, scroll state or undo.
+    /// Relative paths identify vault notes. Outside files use their full path.
     pub fn key(&self) -> Cow<'_, Path> {
         match &self.external {
             Some(folder) => Cow::Owned(folder.root.join(&self.note.path)),
@@ -132,6 +136,14 @@ impl Workspace {
         if let Some(path) = path
             && path.is_absolute()
         {
+            if let Some(folder) = self
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.external.as_ref())
+                .find(|folder| folder.root == path)
+            {
+                return folder.location(None);
+            }
             let tab = self
                 .tabs
                 .iter()
@@ -166,10 +178,38 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn rename(&mut self, path: &Path, name: &str) -> io::Result<()> {
+        let next = renamed_path(path, name)?;
+        if next == path {
+            return Ok(());
+        }
+        if self.tabs.iter().any(|tab| tab.key() == next) {
+            return Err(io::Error::other("A note with that name is already open."));
+        }
+        let open = self.tabs.iter_mut().find(|tab| tab.key() == path);
+        if path.is_absolute() {
+            let tab = open.ok_or_else(|| io::Error::other("This file is no longer open."))?;
+            let file = Path::new(next.file_name().unwrap());
+            tab.external
+                .as_mut()
+                .unwrap()
+                .rename(&tab.note.path, file, Some(&tab.note))?;
+            tab.note.path = file.to_owned();
+        } else {
+            self.vault
+                .rename(path, &next, open.as_ref().map(|tab| &tab.note))?;
+            if let Some(tab) = open {
+                tab.note.path = next;
+            }
+        }
+        Ok(())
+    }
+
     pub fn reload(&mut self) -> io::Result<()> {
         let tab = &mut self.tabs[self.active];
         let note = tab.folder(&self.vault).read(&tab.note.path)?;
         *tab = Tab {
+            id: tab.id,
             external: tab.external.take(),
             ..Tab::new(note)
         };
@@ -223,6 +263,83 @@ impl Workspace {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn rename_keeps_the_buffer_saves_and_sorted_paths_in_the_same_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+        ws.create("Ideas/First.markdown", false).unwrap();
+        ws.create("Ideas/Middle", false).unwrap();
+        let first = Path::new("Ideas/First.markdown");
+        let last = Path::new("Ideas/最後.markdown");
+        let tab = &mut ws.tabs[0];
+        let id = tab.id;
+        tab.note.text.push_str("draft");
+        tab.changed();
+        ws.rename(first, "最後").unwrap();
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.tabs[0].id, id);
+        assert!(ws.tabs[0].dirty());
+        assert!(!root.path().join(first).exists());
+        assert_eq!(ws.vault.files, [Path::new("Ideas/Middle.md"), last]);
+        ws.follow("最後", true).unwrap();
+        assert_eq!(ws.active, 0);
+        ws.save_all().unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join(last)).unwrap(),
+            "# First\n\ndraft"
+        );
+
+        ws.close(1).unwrap();
+        ws.rename(Path::new("Ideas/Middle.md"), "New title.md")
+            .unwrap();
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.vault.files, [Path::new("Ideas/New title.md"), last]);
+        let file = outside.path().join("New title.md");
+        fs::write(&file, "\u{feff}other\r\n").unwrap();
+        ws.open_file(&file).unwrap();
+        let old_key = ws.current().unwrap().key().into_owned();
+        ws.rename(&old_key, "Elsewhere").unwrap();
+        let renamed = outside.path().join("Elsewhere.md");
+        assert_eq!(ws.current().unwrap().key(), renamed.canonicalize().unwrap());
+        assert!(!file.exists());
+        ws.tabs[1].note.text.push_str("more\n");
+        ws.tabs[1].changed();
+        ws.save_all().unwrap();
+        assert_eq!(
+            fs::read_to_string(renamed).unwrap(),
+            "\u{feff}other\r\nmore\r\n"
+        );
+        assert_eq!(ws.vault.files.len(), 2);
+    }
+
+    #[test]
+    fn rename_rejects_moves_collisions_and_external_edits_without_losing_data() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+        ws.create("Folder/Note", false).unwrap();
+        let old = Path::new("Folder/Note.md");
+        let other = root.path().join("Folder/Other.md");
+        fs::write(&other, "existing").unwrap();
+        ws.rename(old, "Note").unwrap();
+        for name in ["", ".", ".hidden", "../Up", "sub/Note", "A\\B", "Other"] {
+            assert!(ws.rename(old, name).is_err(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(other).unwrap(), "existing");
+        assert_eq!(
+            fs::read_to_string(root.path().join(old)).unwrap(),
+            "# Note\n\n"
+        );
+        fs::write(root.path().join(old), "outside change").unwrap();
+        assert!(ws.rename(old, "Renamed").is_err());
+        assert_eq!(ws.vault.files, [old]);
+        assert_eq!(ws.current().unwrap().key(), old);
+        assert_eq!(
+            fs::read_to_string(root.path().join(old)).unwrap(),
+            "outside change"
+        );
+    }
 
     #[test]
     fn separate_files_keep_their_own_paths_saves_links_and_reloads() {

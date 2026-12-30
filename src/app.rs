@@ -17,6 +17,8 @@ pub enum Action {
     Find,
     Refresh,
     Open(PathBuf),
+    StartRename(Option<PathBuf>),
+    CommitRename,
     #[cfg(target_os = "macos")]
     Reveal(Option<PathBuf>),
     CopyPath(Option<PathBuf>),
@@ -73,13 +75,13 @@ impl App {
                     ws.save_all()?;
                 }
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Open a Markdown vault")
+                    .set_title("Open folder")
                     .pick_folder()
                 {
                     let next = session::open(&path)?;
                     if let Some(ws) = &self.workspace {
                         for tab in &ws.tabs {
-                            editor::forget(ctx, &tab.key());
+                            editor::forget(ctx, tab.id);
                         }
                     }
                     let remembered = session::remember(&next.vault.root);
@@ -105,12 +107,12 @@ impl App {
                 match action {
                     Action::PickFile => {
                         if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Open Markdown file")
+                            .set_title("Open file")
                             .add_filter("Markdown", &["md", "markdown"])
                             .pick_file()
                         {
                             ws.open_file(&file)?;
-                            self.sidebar.reveal(ws);
+                            self.sidebar.invalidate();
                             self.editor.focus = true;
                         }
                     }
@@ -124,6 +126,15 @@ impl App {
                         self.sidebar.reveal(ws);
                         self.editor.focus = true;
                     }
+                    Action::StartRename(Some(path)) => self.sidebar.start_rename(path),
+                    Action::StartRename(None) => {
+                        if let Some(tab) = ws.current() {
+                            self.show_sidebar = true;
+                            self.sidebar.reveal(ws);
+                            self.sidebar.start_rename(tab.key().into_owned());
+                        }
+                    }
+                    Action::CommitRename => self.editor.focus = self.sidebar.commit_rename(ws),
                     #[cfg(target_os = "macos")]
                     Action::Reveal(path) => {
                         crate::macos::reveal(&ws.location(path.as_deref())?)?;
@@ -139,8 +150,13 @@ impl App {
                             #[cfg(not(target_os = "macos"))]
                             return Err(io::Error::other("Browser links require macOS."));
                         }
+                        let external = ws.current().is_some_and(|t| t.external.is_some());
                         ws.follow(&link.target, link.destination == Destination::Wiki)?;
-                        self.sidebar.reveal(ws);
+                        if external {
+                            self.sidebar.invalidate();
+                        } else {
+                            self.sidebar.reveal(ws);
+                        }
                         self.editor.focus = true;
                     }
                     Action::Select(index) => {
@@ -149,17 +165,17 @@ impl App {
                         self.editor.focus = true;
                     }
                     Action::Close(index) => {
-                        let path = ws.tabs[index].key().into_owned();
+                        let tab_id = ws.tabs[index].id;
                         let closing_active = index == ws.active;
                         ws.close(index)?;
-                        self.sidebar.reveal(ws);
+                        self.sidebar.invalidate();
                         if ws.current().is_none() {
                             self.show_sidebar = true;
                         }
                         if closing_active {
                             self.editor = Editor::default();
                         }
-                        editor::forget(ctx, &path);
+                        editor::forget(ctx, tab_id);
                     }
                     Action::Save => ws.save_all()?,
                     Action::Source => {
@@ -181,7 +197,7 @@ impl App {
                         for file in files {
                             if crate::vault::is_markdown(&file) {
                                 ws.open_file(&file)?;
-                                self.sidebar.reveal(ws);
+                                self.sidebar.invalidate();
                                 self.editor.focus = true;
                             } else if let Some(tab) = ws.tabs.get_mut(ws.active) {
                                 let markup = crate::images::import(
@@ -219,18 +235,18 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Ok(());
         };
-        let previous = ws.current().map(|tab| tab.key().into_owned());
+        let previous = ws.current().map(|tab| tab.id);
         match kind {
             Prompt::New | Prompt::SaveCopy => {
                 ws.create(name, kind == Prompt::SaveCopy)?;
-                self.sidebar.reveal(ws);
+                self.sidebar.invalidate();
             }
             Prompt::Reload => ws.reload()?,
         }
         if kind != Prompt::New
-            && let Some(path) = previous
+            && let Some(tab_id) = previous
         {
-            editor::forget(ctx, &path);
+            editor::forget(ctx, tab_id);
         }
         self.editor = Editor::default();
         self.editor.focus = kind != Prompt::Reload;
@@ -258,6 +274,9 @@ impl App {
             return Some(Action::Refresh);
         }
         ws.current()?;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            return Some(Action::StartRename(None));
+        }
         if pressed(Key::W) {
             return Some(Action::Close(ws.active));
         }
@@ -543,6 +562,163 @@ mod tests {
         assert_eq!(ws.tabs.len(), 1);
         assert_eq!(ws.current().unwrap().note.text, "inside");
         assert_eq!(fs::read_to_string(path).unwrap(), "outside");
+    }
+
+    #[test]
+    fn rename_in_the_sidebar_selects_the_stem_and_allows_retry_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("My notes");
+        fs::create_dir_all(root.join("Work")).unwrap();
+        fs::write(root.join("Welcome.md"), "# Welcome").unwrap();
+        fs::write(root.join("Work/Plan.markdown"), "draft").unwrap();
+        fs::write(root.join("Work/Taken.markdown"), "existing").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(&root));
+        frame(&mut app, &ctx, vec![]);
+        let start = |app: &mut App, name| {
+            let output = frame(app, &ctx, vec![]);
+            click(
+                app,
+                &ctx,
+                label_position(&output, name),
+                egui::PointerButton::Secondary,
+            );
+            let menu = frame(app, &ctx, vec![]);
+            click(
+                app,
+                &ctx,
+                label_position(&menu, "Rename"),
+                egui::PointerButton::Primary,
+            );
+            frame(app, &ctx, vec![]);
+        };
+        start(&mut app, "Plan");
+        frame(&mut app, &ctx, vec![Event::Text("Taken".into())]);
+        frame(&mut app, &ctx, vec![press(Key::Enter, Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let error = frame(&mut app, &ctx, vec![]);
+        label_position(
+            &error,
+            "A file with that name already exists. Choose another name.",
+        );
+        frame(&mut app, &ctx, vec![Event::Text("Roadmap".into())]);
+        frame(&mut app, &ctx, vec![press(Key::Enter, Modifiers::NONE)]);
+        assert!(!root.join("Work/Plan.markdown").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Work/Roadmap.markdown")).unwrap(),
+            "draft"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Work/Taken.markdown")).unwrap(),
+            "existing"
+        );
+        assert_eq!(app.workspace.as_ref().unwrap().tabs.len(), 1);
+        start(&mut app, "Welcome");
+        frame(&mut app, &ctx, vec![Event::Text("Unwanted".into())]);
+        frame(&mut app, &ctx, vec![press(Key::Escape, Modifiers::NONE)]);
+        let output = frame(&mut app, &ctx, vec![]);
+        label_position(&output, "Welcome");
+        assert_eq!(
+            fs::read_to_string(root.join("Welcome.md")).unwrap(),
+            "# Welcome"
+        );
+    }
+
+    #[test]
+    fn f2_renames_a_dropped_file_and_returns_to_the_same_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let original = other.path().join("Note.md");
+        fs::write(&original, "First").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(dir.path()));
+        app.action(&ctx, Action::DropFiles(vec![original.clone()]))
+            .unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text(" draft".into())]);
+        app.show_sidebar = false;
+        frame(&mut app, &ctx, vec![press(Key::F2, Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![Event::Text("New".into())]);
+        let check = label_position(&output, egui_phosphor::regular::CHECK);
+        click(&mut app, &ctx, check, egui::PointerButton::Primary);
+        let output = frame(&mut app, &ctx, vec![]);
+        label_position(&output, "New");
+        assert!(!original.exists());
+        frame(&mut app, &ctx, vec![Event::Text("!".into())]);
+        frame(&mut app, &ctx, vec![press(Key::S, Modifiers::COMMAND)]);
+        assert_eq!(
+            fs::read_to_string(other.path().join("New.md")).unwrap(),
+            "First draft!"
+        );
+        assert!(app.workspace.as_ref().unwrap().vault.files.is_empty());
+    }
+
+    #[test]
+    fn open_file_button_explains_its_action_next_to_new_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(session::open(dir.path()));
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let new_note = label_position(&output, "New note");
+        let open_file = label_position(&output, egui_phosphor::regular::FILE_ARROW_UP);
+        assert!(open_file.x > new_note.x && (open_file.y - new_note.y).abs() < 2.0);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(open_file)]);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Open file"))
+        }));
+    }
+
+    #[test]
+    fn appearance_button_toggles_the_effective_theme_in_one_click() {
+        use egui::ThemePreference::{Dark, Light};
+        use egui_phosphor::regular::{MOON, SUN};
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut sidebar = ui::Sidebar::default();
+        let mut draw = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 490.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| sidebar.show(ui, None, &mut action),
+            );
+            output.textures_delta.clear();
+            (output, action)
+        };
+        ctx.set_theme(Light);
+        for (icon, expected) in [(MOON, Dark), (SUN, Light)] {
+            draw(vec![]);
+            let (output, _) = draw(vec![]);
+            let pos = label_position(&output, icon);
+            assert!(pos.x > label_position(&output, "Open folder").x && pos.y > 430.0);
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![Event::PointerMoved(pos), press(true)]);
+            let (_, action) = draw(vec![press(false)]);
+            let Some(Action::Appearance(theme)) = action else {
+                panic!("No theme change")
+            };
+            assert_eq!(theme, expected);
+            ctx.set_theme(theme);
+        }
     }
 
     #[test]

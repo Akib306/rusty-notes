@@ -1,4 +1,4 @@
-use std::{ops::Range, path::Path};
+use std::ops::Range;
 
 use eframe::egui::{
     self, Context, FontId, Id, TextBuffer, TextEdit, Ui,
@@ -95,16 +95,16 @@ impl Format {
     }
 }
 
-fn editor_id(path: &Path) -> Id {
-    Id::unique(("note editor", path))
+fn editor_id(tab_id: u64) -> Id {
+    Id::unique(("note editor", tab_id))
 }
 
-pub fn forget(ctx: &Context, path: &Path) {
-    ctx.data_mut(|data| data.remove::<TextEditState>(editor_id(path)));
+pub fn forget(ctx: &Context, tab_id: u64) {
+    ctx.data_mut(|data| data.remove::<TextEditState>(editor_id(tab_id)));
 }
 
 fn state(ctx: &Context, tab: &Tab) -> TextEditState {
-    let id = editor_id(&tab.key());
+    let id = editor_id(tab.id);
     TextEdit::load_state(ctx, id).unwrap_or_else(|| {
         let mut state = TextEditState::default();
         // egui stores whole strings in the undo history. Give large notes
@@ -143,7 +143,7 @@ fn edit_selection(
     tab: &mut Tab,
     edit: impl FnOnce(&mut String, Range<usize>) -> Range<usize>,
 ) {
-    let id = editor_id(&tab.key());
+    let id = editor_id(tab.id);
     let mut state = state(ctx, tab);
     let range = state
         .cursor
@@ -253,7 +253,7 @@ impl Editor {
     }
 
     pub fn show(&mut self, ui: &mut Ui, tab: &mut Tab, vault: &Vault) -> Option<Link> {
-        let id = editor_id(&tab.key());
+        let id = editor_id(tab.id);
         if self.active != Some(id) {
             self.active = Some(id);
             self.previews = Previews::default();
@@ -795,7 +795,7 @@ mod interaction {
             state
                 .cursor
                 .set_char_range(Some(CCursorRange::one(CCursor::new(index))));
-            state.store(&ctx, editor_id(&tab.key()));
+            state.store(&ctx, editor_id(tab.id));
             let mut output = ctx.run_ui(RawInput::default(), |ui| {
                 editor.show(ui, tab, &ws.vault);
             });

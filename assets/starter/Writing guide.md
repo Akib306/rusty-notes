@@ -23,8 +23,8 @@ fn main() {
 Paste an image, drag it into the note, or choose **Insert image**. Rusty Notes keeps a copy beside the note in the Attachments folder. You can also reference a file in the vault with `![Sunset](Photos/sunset.jpg)`.
 
 ## Shortcuts
-- **⌘N** for a new note and **⌘O** to open a vault
-- **⇧⌘O** to open another Markdown file alongside the vault
+- **⌘N** for a new note and **⌘O** to open a folder
+- **⇧⌘O** to open another Markdown file alongside the current folder
 - **⌘P** to find a note and **⌘W** to close it
 - **⌘B** for bold, **⌘I** for italics and **⌘K** for a link
 - **⌘E** to toggle source and **⌘S** to save now

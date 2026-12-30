@@ -6,28 +6,36 @@ offline. It needs no account, server, database or sync service.
 
 ## Start writing
 
-Use **Open vault** to choose a folder. An empty folder works too. Rusty Notes
-looks for UTF-8 `.md` and `.markdown` files in the folder and its subfolders.
+Use **Open folder** to choose a folder, also called a vault. An empty folder
+works too. Rusty Notes looks for UTF-8 `.md` and `.markdown` files in the
+folder and its subfolders.
 Dot-prefixed entries and symbolic links are skipped. Click a folder in the
 sidebar to expand or collapse it. Search checks filenames and folder names,
 including collapsed folders. Press Return to open the first match.
 
-To work on a Markdown file without switching vaults, press **⇧⌘O**, click
-the file button next to **New note**, or drop the file into the window.
-Files outside the vault appear above its tree and save in their original
-locations. Their relative links and attachments use their own parent folder.
-Hover over an open note and click the close button to release it. Closing a
-vault note leaves it in the tree.
+To open a Markdown file alongside your current folder, click **Open file**
+next to **New note**, press **⇧⌘O**, or drop the file into the window.
+Outside files appear under their own collapsible folders above the main tree.
+Only files you open appear there. Their relative links and attachments use
+their own parent folder. Hover over a note and click the close button to
+release it. Closing the last outside file removes its folder from the sidebar.
+Notes in the main folder stay listed when closed.
+
+Right-click or Control-click a file in the sidebar and choose **Rename**,
+or press **F2** to rename the current note.
+Type a new name and press Return or click the checkmark. Escape cancels.
+The file stays in its folder and keeps its extension unless you specify
+`.md` or `.markdown`. Renaming leaves note contents and links unchanged.
 
 With no folder selected, the first launch creates two editable starter notes
 in the app's **My notes** folder. Click **Writing guide** in the Welcome note
-to try a link. Hover over the vault name in the sidebar to see the full path.
-Right-click or Control-click the vault name or a note to **Show in
-Finder** or **Copy Path**. The chosen vault is remembered for the next launch.
+to try a link. Hover over a top-level folder to see its full path.
+Right-click or Control-click it or a note to **Show in Finder** or
+**Copy Path**. The main folder is remembered for the next launch.
 
-Use the appearance button next to **Open vault** to choose **Use system**,
-**Light** or **Dark**. By default the app follows macOS. Rusty Notes saves
-your choice outside the vault.
+Click the moon or sun at the bottom right of the sidebar to switch between
+light and dark. The app follows macOS until you make your first choice,
+then remembers it outside the vault.
 
 Use **New note** and enter a title. A name like `Projects/Launch` creates
 `Projects/Launch.md` and any missing folders. Existing files are protected.
@@ -90,7 +98,7 @@ Hold Command with each key.
 
 | Key | Action |
 | --- | --- |
-| O | Open a vault |
+| O | Open a folder |
 | Shift + O | Open a Markdown file alongside the vault |
 | N | Create a note |
 | P | Find a note by path |
@@ -140,6 +148,14 @@ The tests use temporary vaults and simulated editor input. See
 tradeoffs and initial memory measurements. The app indexes paths in memory
 and lays out the active note as a whole. Large individual documents can still
 be expensive. File scanning and saves currently run on the UI thread.
+
+To measure sidebar performance, run
+`cargo test --locked --release sidebar_timings -- --ignored --nocapture`.
+The test uses 10,000 indexed paths in 100 folders and a 1120 × 770 window.
+It warms up each operation, then reports nine batches of 100 iterations
+in nanoseconds per operation. Drawing includes egui layout and tessellation.
+Switching alternates between two open notes at opposite ends of the list.
+The timings exclude disk access, editor layout and GPU rendering.
 
 Inter is bundled under the [SIL Open Font License](assets/fonts/OFL.txt).
 Toolbar icons come from [Phosphor](https://phosphoricons.com/) via

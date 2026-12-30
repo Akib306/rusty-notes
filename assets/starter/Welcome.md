@@ -10,4 +10,4 @@ Type `**bold**` or `_italic_` and press Return to see the formatting. Switch to 
 - Open [[Writing guide]] for examples of links, images and code blocks.
 
 ## Find your files
-Right-click a note or the vault name and choose **Show in Finder**. Use **Open vault** to work in another folder, or **New note** to start writing here.
+Use **Open folder** to switch folders. To keep this one open, click **Open file** next to **New note**. Right-click a note in the sidebar to **Rename** it or **Show in Finder**.
