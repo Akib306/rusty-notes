@@ -1,13 +1,13 @@
 # Welcome to Rusty Notes
 
-This is a real note. Edit it, close it and come back. Your changes are saved as **plain Markdown** on this device.
+Your notes are **plain Markdown files** on this Mac. Edits save automatically.
 
-## Write as you go
-Type `**bold**` or `_italic_` and watch the formatting appear. Move the cursor inside a word to edit its markers, or switch to **Source** to see the whole file.
+## Write your first line
+Type `**bold**` or `_italic_` and press Return to see the formatting. Switch to **Source** to see every marker.
 
-- Start a heading with `#` and a space.
-- Select text and use the toolbar to add a <span style="color: green">touch of color</span>.
-- Open [[Writing guide]] in another tab for more examples.
+- [ ] Click this checkbox to complete a task.
+- Select a few words and give them a <span style="color: green">touch of color</span>.
+- Open [[Writing guide]] for examples of links, images and code blocks.
 
-## Bring your own notes
-Choose **Open vault** to work in an existing folder, or use **New note** to start writing here. A vault is just a folder of Markdown files.
+## Find your files
+Right-click a note or the vault name and choose **Show in Finder**. Use **Open vault** to work in another folder, or **New note** to start writing here.

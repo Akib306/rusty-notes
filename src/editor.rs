@@ -8,7 +8,10 @@ use eframe::egui::{
 };
 
 use crate::{
-    markdown::{self, COLORS, INK, Link, Markdown, byte_at},
+    images::Previews,
+    markdown::{self, Link, Markdown, byte_at},
+    theme::{COLOR_NAMES, colors},
+    vault::Vault,
     workspace::Tab,
 };
 
@@ -18,6 +21,7 @@ pub enum Format {
     Italic,
     Strike,
     Code,
+    CodeBlock,
     Link,
     Color(Option<&'static str>),
 }
@@ -30,6 +34,29 @@ impl Format {
             Self::Italic => ("_", "_"),
             Self::Strike => ("~~", "~~"),
             Self::Code => ("`", "`"),
+            Self::CodeBlock => {
+                let start = byte_at(text, chars.start);
+                let end = byte_at(text, chars.end);
+                let before = if start == 0 || text[..start].ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let after = if text[end..].starts_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let mut fence = "```".to_owned();
+                while text[start..end].contains(&fence) {
+                    fence.push('`');
+                }
+                let left = format!("{before}{fence}\n");
+                let right = format!("\n{fence}{after}");
+                text.insert_str(end, &right);
+                text.insert_str(start, &left);
+                return chars.start + left.len()..chars.end + left.len();
+            }
             Self::Link => ("[[", "]]"),
             Self::Color(color) => {
                 open = color.map(markdown::color_span).unwrap_or_default();
@@ -40,9 +67,9 @@ impl Format {
         let mut end = byte_at(text, chars.end);
         let mut cursor = chars.start;
         let existing = if matches!(self, Self::Color(_)) {
-            COLORS
+            COLOR_NAMES
                 .iter()
-                .map(|(name, _)| markdown::color_span(name))
+                .map(|name| markdown::color_span(name))
                 .find(|tag| text[..start].ends_with(tag))
         } else {
             text[..start].ends_with(left).then(|| left.to_string())
@@ -77,7 +104,7 @@ pub fn forget(ctx: &Context, path: &Path) {
 }
 
 fn state(ctx: &Context, tab: &Tab) -> TextEditState {
-    let id = editor_id(&tab.note.path);
+    let id = editor_id(&tab.key());
     TextEdit::load_state(ctx, id).unwrap_or_else(|| {
         let mut state = TextEditState::default();
         // egui stores whole strings in the undo history. Give large notes
@@ -92,33 +119,146 @@ fn state(ctx: &Context, tab: &Tab) -> TextEditState {
 }
 
 pub fn format_selection(ctx: &Context, tab: &mut Tab, format: Format) {
-    let id = editor_id(&tab.note.path);
+    edit_selection(ctx, tab, |text, range| format.apply(text, range));
+}
+
+pub fn insert_image(ctx: &Context, tab: &mut Tab, markdown: &str) {
+    edit_selection(ctx, tab, |text, chars| {
+        let start = byte_at(text, chars.start);
+        let end = byte_at(text, chars.end);
+        let mut insertion = String::new();
+        if start > 0 && !text[..start].ends_with('\n') {
+            insertion.push('\n');
+        }
+        insertion.push_str(markdown);
+        insertion.push('\n');
+        text.replace_range(start..end, &insertion);
+        let cursor = chars.start + insertion.chars().count();
+        cursor..cursor
+    });
+}
+
+fn edit_selection(
+    ctx: &Context,
+    tab: &mut Tab,
+    edit: impl FnOnce(&mut String, Range<usize>) -> Range<usize>,
+) {
+    let id = editor_id(&tab.key());
     let mut state = state(ctx, tab);
     let range = state
         .cursor
         .char_range()
         .unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(&tab.note.text)))
         .as_sorted_char_range();
-    let selection = format.apply(&mut tab.note.text, range.start.0..range.end.0);
+    let selection = edit(&mut tab.note.text, range.start.0..range.end.0);
     state.cursor.set_char_range(Some(CCursorRange::two(
         CCursor::new(selection.start),
         CCursor::new(selection.end),
     )));
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
+    tab.draft_line = None;
     tab.changed();
+}
+
+/// Only a freshly typed opening fence is a shortcut. Parse the real source
+/// here because Live intentionally masks the line currently being typed.
+fn pair_fence(text: &mut String, cursor: CCursor) -> Option<CCursor> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+    let end = byte_at(text, cursor.index.0);
+    let before = &text[..end];
+    let line = before.rsplit('\n').next()?;
+    let indent = line.strip_suffix("```")?;
+    if indent.len() > 3
+        || !indent.bytes().all(|b| b == b' ')
+        || !(end == text.len() || text[end..].starts_with('\n'))
+    {
+        return None;
+    }
+    let start = end - 3;
+    let unpaired = Parser::new(text).into_offset_iter().any(|(event, range)| {
+        matches!(
+            event,
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+        ) && range.start == start
+            && crate::code::Block::fenced(text, range.clone()).body.end == range.end
+    });
+    if !unpaired {
+        return None;
+    }
+    let after = if end == text.len() { "\n" } else { "" };
+    let insertion = format!("\n{indent}\n{indent}```{after}");
+    let next = cursor.index.0 + 1 + indent.len();
+    text.insert_str(end, &insertion);
+    Some(CCursor::new(next))
+}
+
+/// TextEdit's caret extends beyond the whole layout row, including heading
+/// leading and image space. Keep its native timing, clipping and IME behavior
+/// and shorten just the vertical cursor stroke to the adjacent font.
+fn fit_caret(ui: &Ui, output: &TextEditOutput, background: egui::layers::ShapeIdx, source: bool) {
+    let Some(range) = output.cursor_range else {
+        return;
+    };
+    let cursor = range.primary;
+    let layout = output.galley.layout_from_cursor(cursor);
+    let Some(row) = output.galley.rows.get(layout.row) else {
+        return;
+    };
+    let glyph = row
+        .glyphs
+        .get(layout.column.0)
+        .or_else(|| row.glyphs.last());
+    let (center, height) = if let Some(glyph) = glyph {
+        let font = glyph.font_rect();
+        (row.pos.y + font.center().y, font.height() * 0.8)
+    } else {
+        (row.rect().center().y, if source { 16.0 } else { 17.0 })
+    };
+    let center = output.galley_pos.y + center;
+    let half = height.min(row.rect().height()) * 0.5;
+    let x = output.galley_pos.x + output.galley.pos_from_cursor(cursor).left();
+    let caret = ui.visuals().text_cursor.stroke;
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|graphics| {
+        let shapes = graphics.entry(layer);
+        for i in background.0 + 1..shapes.next_idx().0 {
+            shapes.mutate_shape(egui::layers::ShapeIdx(i), |shape| {
+                if let egui::Shape::LineSegment { points, stroke } = &mut shape.shape
+                    && *stroke == caret
+                    && points[0].x == points[1].x
+                    && (points[0].x - x).abs() < 1.0
+                {
+                    points[0].y = center - half;
+                    points[1].y = center + half;
+                }
+            });
+        }
+    });
 }
 
 #[derive(Default)]
 pub struct Editor {
     document: Markdown,
-    fingerprint: Option<blake3::Hash>,
+    active: Option<Id>,
+    previews: Previews,
+    fingerprint: Option<(blake3::Hash, Option<usize>, bool)>,
     pub focus: bool,
 }
 
 impl Editor {
-    pub fn show(&mut self, ui: &mut Ui, tab: &mut Tab) -> Option<Link> {
-        let id = editor_id(&tab.note.path);
+    pub fn focused(&self, ctx: &Context) -> bool {
+        self.active
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, tab: &mut Tab, vault: &Vault) -> Option<Link> {
+        let id = editor_id(&tab.key());
+        if self.active != Some(id) {
+            self.active = Some(id);
+            self.previews = Previews::default();
+            self.fingerprint = None;
+        }
         // A dismissed modal still owns focus for one egui pass.
         if self.focus {
             if ui.memory(|m| m.allows_interaction(ui.layer_id())) {
@@ -136,24 +276,50 @@ impl Editor {
                     && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released())
             })
             .map(|r| r.primary.index.0);
+        let vault = tab.external.as_ref().unwrap_or(vault);
         let source = tab.source;
+        let draft = tab.draft_line;
+        let background = ui.painter().add(egui::Shape::Noop);
+        let indent = source
+            || caret.is_some_and(|pos| {
+                let pos = byte_at(&tab.note.text, pos);
+                self.document
+                    .blocks
+                    .iter()
+                    .any(|b| b.body.start <= pos && pos <= b.body.end)
+            });
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
             let text = buf.as_str();
             let job = if source || text.is_empty() {
-                LayoutJob::simple(text.to_owned(), FontId::monospace(16.0), INK, width)
+                LayoutJob::simple(
+                    text.to_owned(),
+                    FontId::monospace(16.0),
+                    colors(ui).ink,
+                    width,
+                )
             } else {
                 let hash = blake3::hash(text.as_bytes());
-                if self.fingerprint != Some(hash) {
-                    self.document = Markdown::parse(text);
-                    self.fingerprint = Some(hash);
+                let dark = ui.visuals().dark_mode;
+                if self.fingerprint != Some((hash, draft, dark)) {
+                    self.document = Markdown::parse(text, draft, dark);
+                    self.fingerprint = Some((hash, draft, dark));
                 }
+                self.previews
+                    .update(ui.ctx(), vault, &tab.note.path, &mut self.document.pictures);
                 let byte = caret.map(|index| byte_at(text, index));
-                self.document.layout(text, byte, width)
+                self.document.layout(text, byte, width, colors(ui))
             };
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
+        let typed_tick = !source
+            && ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Text(text) if text.ends_with('`')))
+            });
         let output = TextEdit::multiline(&mut tab.note.text)
             .id(id)
+            .lock_focus(indent)
             .font(FontId::proportional(17.0))
             .frame(egui::Frame::NONE)
             .desired_width(f32::INFINITY)
@@ -161,33 +327,220 @@ impl Editor {
             .hint_text("Start writing…")
             .layouter(&mut layouter)
             .show(ui);
+        fit_caret(ui, &output, background, source);
         if output.response.changed() {
+            if typed_tick
+                && let Some(range) = output.cursor_range.filter(|r| r.is_empty())
+                && let Some(next) = pair_fence(&mut tab.note.text, range.primary)
+            {
+                let mut state = output.state;
+                state.cursor.set_char_range(Some(CCursorRange::one(next)));
+                state.store(ui.ctx(), id);
+                tab.draft_line = None;
+                tab.changed();
+                ui.ctx().request_discard("Inserted matching code fence");
+                ui.ctx().request_repaint();
+                return None;
+            }
             tab.changed();
+            // Only edits start a draft. Moving the caret, clicking a link or
+            // reopening an existing file must not unformat the line.
+            tab.draft_line = output.state.cursor.char_range().and_then(|range| {
+                let end = byte_at(&tab.note.text, range.primary.index.0);
+                let before = &tab.note.text[..end];
+                let start = before.rfind('\n').map_or(0, |i| i + 1);
+                (start < end).then_some(start)
+            });
+            if draft != tab.draft_line {
+                // TextEdit lays out the mutation before returning the new cursor.
+                // Redo that first frame to avoid a flash of styled text.
+                ui.ctx().request_discard("Markdown draft moved");
+            }
         }
         if output.state.cursor.char_range() != previous || output.response.changed() {
             ui.ctx().request_repaint();
         }
+        // The closing fence is invisible in Live. Moving vertically across it
+        // should land on an editable line, never inside its hidden backticks.
+        if !source
+            && !output.response.changed()
+            && !self.document.blocks.is_empty()
+            && let Some(cursor) = output.cursor_range.filter(|range| range.is_empty())
+            && let Some(down) = ui.input(|i| {
+                if !i.modifiers.is_none() {
+                    None
+                } else if i.key_pressed(egui::Key::ArrowDown) {
+                    Some(true)
+                } else if i.key_pressed(egui::Key::ArrowUp) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        {
+            let text = &tab.note.text;
+            let pos = byte_at(text, cursor.primary.index.0);
+            if let Some(block) = self.document.blocks.iter().find(|block| {
+                block.body.end < block.range.end
+                    && (block.body.end..=block.range.end).contains(&pos)
+            }) && let Some((fence, _)) = text[block.body.end..].split_once('\n')
+            {
+                let target = if down {
+                    block.body.end + fence.len() + 1
+                } else {
+                    block.body.end.saturating_sub(1)
+                };
+                let next = CCursor::new(text[..target].chars().count());
+                let mut state = output.state;
+                state.cursor.set_char_range(Some(CCursorRange::one(next)));
+                state.store(ui.ctx(), id);
+                ui.ctx().request_discard("Skipped closing code fence");
+                return None;
+            }
+        }
+        if !source && !tab.note.text.is_empty() {
+            let (mut offset, mut index) = (0, 0);
+            for &start in &self.document.rules {
+                index += tab.note.text[offset..start].chars().count();
+                offset = start;
+                let row = output.galley.pos_from_cursor(CCursor::new(index));
+                ui.painter().hline(
+                    output.response.rect.x_range(),
+                    output.galley_pos.y + row.center().y,
+                    egui::Stroke::new(1.0, colors(ui).border),
+                );
+            }
+            for picture in &self.document.pictures {
+                if let Some(texture) = &picture.texture
+                    && let Some(size) = picture.size(output.galley.job.wrap.max_width)
+                {
+                    let index = tab.note.text[..picture.range.start].chars().count() + 1;
+                    let row = output.galley.pos_from_cursor(CCursor::new(index));
+                    let top = output.galley_pos + egui::vec2(0.0, row.center().y - size.y / 2.0);
+                    let rect = egui::Rect::from_min_size(top, size);
+                    if ui.is_rect_visible(rect) {
+                        egui::Image::new((texture.id(), size))
+                            .corner_radius(6)
+                            .paint_at(ui, rect);
+                    }
+                }
+            }
+            let shapes = self.code_blocks(ui, &output, tab);
+            ui.painter().set(background, egui::Shape::Vec(shapes));
+        }
         if !source
             && output.response.hovered()
             && !tab.note.text.is_empty()
-            && let Some(link) = self.hovered_link(&output, &tab.note.text)
+            && (!self.document.links.is_empty() || !self.document.tasks.is_empty())
+            && let Some(byte) = Self::hovered_byte(&output, &tab.note.text)
         {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            if output.response.clicked() {
-                return Some(link.clone());
+            if let Some(task) = self.document.tasks.iter().find(|task| task.contains(&byte)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if output.response.clicked() {
+                    let mark = if &tab.note.text[task.clone()] == "[ ]" {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    tab.note.text.replace_range(task.clone(), mark);
+                    tab.changed();
+                    ui.ctx().request_repaint();
+                }
+            } else if let Some(link) = self
+                .document
+                .links
+                .iter()
+                .find(|link| link.label.contains(&byte))
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if output.response.clicked() {
+                    return Some(link.clone());
+                }
+                let verb = if link.destination == markdown::Destination::Web {
+                    "Open in browser"
+                } else {
+                    "Open note"
+                };
+                output
+                    .response
+                    .response
+                    .on_hover_text(format!("{verb} · {}", link.target));
             }
-            output
-                .response
-                .response
-                .on_hover_text(format!("Open {}", link.target));
         }
         None
     }
 
-    fn hovered_link(&self, output: &TextEditOutput, text: &str) -> Option<&Link> {
-        if self.document.links.is_empty() {
-            return None;
+    fn code_blocks(&self, ui: &mut Ui, output: &TextEditOutput, tab: &mut Tab) -> Vec<egui::Shape> {
+        use egui::{Button, Rect, RichText, Shape, pos2, vec2};
+        let text = &tab.note.text;
+        let mut change = None;
+        let p = colors(ui);
+        let mut shapes = Vec::new();
+        let mut offset = 0;
+        let mut index = 0;
+        for block in &self.document.blocks {
+            index += text[offset..block.range.start].chars().count();
+            let first = output.galley.pos_from_cursor(CCursor::new(index));
+            index += text[block.range.clone()].chars().count();
+            offset = block.range.end;
+            let last = output
+                .galley
+                .pos_from_cursor(CCursor::new(index.saturating_sub(1)));
+            let rect = Rect::from_min_max(
+                pos2(
+                    output.galley_pos.x - 14.0,
+                    output.galley_pos.y + first.top(),
+                ),
+                pos2(
+                    output.response.rect.right() + 14.0,
+                    output.galley_pos.y + last.bottom(),
+                ),
+            );
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            shapes.push(Shape::rect_filled(rect, 8.0, p.surface));
+            let header = rect.left_top() + vec2(6.0, 4.0);
+            let language = &text[block.language.clone()];
+            if let Some(value) = crate::code::language_picker(ui, header, language) {
+                change = Some((block, value));
+            }
+            let button = Rect::from_min_size(rect.right_top() + vec2(-77.0, 4.0), vec2(69.0, 28.0));
+            let id = output.response.id.with(("copied", block.range.start));
+            let now = ui.input(|i| i.time);
+            let copied = ui
+                .data(|d| d.get_temp::<f64>(id))
+                .is_some_and(|until| now < until);
+            let label = if copied { "Copied" } else { "Copy" };
+            if ui
+                .place(
+                    button,
+                    Button::new(RichText::new(label).size(13.0).color(p.secondary))
+                        .frame_when_inactive(false),
+                )
+                .on_hover_text("Copy code")
+                .clicked()
+            {
+                let code = &text[block.body.clone()];
+                ui.ctx()
+                    .copy_text(code.strip_suffix('\n').unwrap_or(code).to_owned());
+                ui.data_mut(|d| d.insert_temp(id, now + 1.5));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(1500));
+            }
         }
+        if let Some((block, language)) = change {
+            edit_selection(ui.ctx(), tab, |text, _| {
+                text.replace_range(block.language.clone(), language);
+                let body = block.body.start - block.language.len() + language.len();
+                let cursor = text[..body].chars().count();
+                cursor..cursor
+            });
+        }
+        shapes
+    }
+
+    fn hovered_byte(output: &TextEditOutput, text: &str) -> Option<usize> {
         let pos = output.response.hover_pos()? - output.galley_pos;
         let cursor = output.galley.cursor_from_pos(pos);
         let rect = output.galley.pos_from_cursor(cursor);
@@ -200,17 +553,21 @@ impl Editor {
         } else {
             cursor.index.0
         };
-        let byte = byte_at(text, index);
-        self.document
-            .links
-            .iter()
-            .find(|link| link.label.contains(&byte))
+        Some(byte_at(text, index))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_wraps_selected_code_without_colliding_with_inner_fences() {
+        let mut text = String::from("🌲 ```🌍!");
+        let selected = Format::CodeBlock.apply(&mut text, 2..6);
+        assert_eq!(text, "🌲 \n````\n```🌍\n````\n!");
+        assert_eq!(selected, 8..12);
+    }
 
     #[test]
     fn formatting_toggles_and_recolors_unicode_without_touching_neighbors() {
@@ -240,6 +597,7 @@ mod interaction {
         ctx: &Context,
         editor: &mut Editor,
         tab: &mut Tab,
+        vault: &Vault,
         events: Vec<Event>,
     ) -> (egui::epaint::TextShape, Option<Link>) {
         let mut link = None;
@@ -249,7 +607,7 @@ mod interaction {
                 ..Default::default()
             },
             |ui| {
-                link = editor.show(ui, tab);
+                link = editor.show(ui, tab, vault);
             },
         );
         output.textures_delta.clear();
@@ -265,7 +623,7 @@ mod interaction {
     }
 
     #[test]
-    fn typing_renders_on_completion_and_source_is_lossless() {
+    fn typing_stays_raw_until_enter_and_source_is_lossless() {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
         ws.create("Test", false).unwrap();
@@ -275,14 +633,32 @@ mod interaction {
             focus: true,
             ..Default::default()
         };
-        render(&ctx, &mut editor, tab, vec![]);
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
         for input in ["**", "🌍", "**"] {
-            render(&ctx, &mut editor, tab, vec![Event::Text(input.into())]);
+            render(
+                &ctx,
+                &mut editor,
+                tab,
+                &ws.vault,
+                vec![Event::Text(input.into())],
+            );
         }
-        let (live, _) = render(&ctx, &mut editor, tab, vec![]);
+        let (draft, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
         assert_eq!(tab.note.text, "# Test\n\n**🌍**");
         assert!(tab.dirty());
-        assert_eq!(live.galley.text().replace('\u{2060}', ""), "Test\n\n🌍");
+        assert_eq!(
+            draft.galley.text().replace('\u{2060}', ""),
+            "Test\n\n**🌍**"
+        );
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let (live, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![enter]);
+        assert_eq!(live.galley.text().replace('\u{2060}', ""), "Test\n\n🌍\n");
         assert_eq!(live.galley.end().index.0, tab.note.text.chars().count());
         let x = |i: usize| live.galley.pos_from_cursor(CCursor::new(i)).left();
         assert!(
@@ -291,8 +667,242 @@ mod interaction {
             x(2) - x(0)
         );
         tab.source = true;
-        let (raw, _) = render(&ctx, &mut editor, tab, vec![]);
+        let (raw, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
         assert_eq!(raw.galley.text(), tab.note.text);
+    }
+
+    #[test]
+    fn third_backtick_places_cursor_inside_a_complete_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("🌲", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        for _ in 0..3 {
+            render(
+                &ctx,
+                &mut editor,
+                tab,
+                &ws.vault,
+                vec![Event::Text("`".into())],
+            );
+        }
+        assert_eq!(tab.note.text, "# 🌲\n\n```\n\n```\n");
+        assert_eq!(editor.document.blocks.len(), 1);
+        assert!(tab.draft_line.is_none());
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Text("**literal**".into())],
+        );
+        assert_eq!(tab.note.text, "# 🌲\n\n```\n**literal**\n```\n");
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Text("After".into())],
+        );
+        assert!(tab.note.text.ends_with("\n```\nAfter"), "{}", tab.note.text);
+        assert!(tab.dirty());
+    }
+
+    #[test]
+    fn fence_shortcut_does_not_pair_inline_closing_existing_pasted_or_source_text() {
+        for raw in [
+            "text ```",
+            "    ```",
+            "```rust\nx\n```",
+            "~~~~\n```",
+            "```\nhello\n```",
+        ] {
+            let mut text = raw.to_owned();
+            let pos = if raw == "```\nhello\n```" {
+                3
+            } else {
+                text.chars().count()
+            };
+            assert!(pair_fence(&mut text, CCursor::new(pos)).is_none(), "{raw}");
+        }
+        let mut text = "  ```\nnext".to_owned();
+        let cursor = pair_fence(&mut text, CCursor::new(5)).unwrap();
+        assert_eq!(text, "  ```\n  \n  ```\nnext");
+        assert_eq!(cursor.index.0, 8);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        let ctx = Context::default();
+        for (source, input) in [
+            (false, Event::Paste("```".into())),
+            (true, Event::Text("```".into())),
+        ] {
+            ws.create(if source { "Source" } else { "Paste" }, false)
+                .unwrap();
+            let tab = &mut ws.tabs[ws.active];
+            tab.source = source;
+            let mut editor = Editor {
+                focus: true,
+                ..Default::default()
+            };
+            render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+            render(&ctx, &mut editor, tab, &ws.vault, vec![input]);
+            assert!(tab.note.text.ends_with("\n\n```"));
+        }
+    }
+
+    #[test]
+    fn blinking_caret_follows_the_font_instead_of_row_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Test", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        let ctx = Context::default();
+        crate::ui::configure(&ctx);
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        tab.note.text = "# Heading\nBody\n```\ncode\n```\n".into();
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        let stroke = ctx.global_style().visuals.text_cursor.stroke;
+        for (index, min, max) in [
+            (4, 28., 36.),
+            (12, 14., 19.),
+            (21, 12., 18.),
+            (tab.note.text.chars().count(), 14., 19.),
+        ] {
+            let mut state = state(&ctx, tab);
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+            state.store(&ctx, editor_id(&tab.key()));
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                editor.show(ui, tab, &ws.vault);
+            });
+            output.textures_delta.clear();
+            let height = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::LineSegment { points, stroke: s } if *s == stroke => {
+                        Some(points[1].y - points[0].y)
+                    }
+                    _ => None,
+                })
+                .expect("focused text caret");
+            assert!(
+                (min..=max).contains(&height),
+                "caret at {index} is {height} points high"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_a_fence_commits_on_return_and_keeps_code_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Test", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        for line in ["```rust", "// **literal** 🌲 [[Note]]", "```", "**after**"] {
+            let (raw, _) = render(
+                &ctx,
+                &mut editor,
+                tab,
+                &ws.vault,
+                vec![Event::Text(line.into())],
+            );
+            assert!(raw.galley.text().ends_with(line), "typing {line}");
+            let (live, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![enter.clone()]);
+            assert_eq!(live.galley.end().index.0, tab.note.text.chars().count());
+            assert_eq!(editor.document.blocks.len(), 1);
+            assert!(editor.document.links.is_empty());
+            if line == "**after**" {
+                assert_eq!(
+                    live.galley.text().replace('\u{2060}', ""),
+                    "Test\n\n\n// **literal** 🌲 [[Note]]\n\nafter\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tasks_toggle_in_place_and_plain_urls_click_through_as_web_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Test", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        tab.note.text = "🌲\n\n- [ ] Trip\n\nhttps://example.org".into();
+        let ctx = Context::default();
+        let mut editor = Editor::default();
+        for (label, expected) in [("☐", "[x]"), ("☑", "[ ]"), ("https", "[ ]")] {
+            let (shape, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+            let index = shape
+                .galley
+                .text()
+                .split_once(label)
+                .unwrap()
+                .0
+                .chars()
+                .count();
+            let cursor = shape.galley.pos_from_cursor(CCursor::new(index));
+            let pos = shape.pos + cursor.center().to_vec2() + egui::vec2(3.0, 0.0);
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            render(
+                &ctx,
+                &mut editor,
+                tab,
+                &ws.vault,
+                vec![Event::PointerMoved(pos), click(true)],
+            );
+            let (_, link) = render(&ctx, &mut editor, tab, &ws.vault, vec![click(false)]);
+            assert!(tab.note.text.contains(expected), "{}", tab.note.text);
+            if label == "https" {
+                let link = link.unwrap();
+                assert_eq!(link.destination, markdown::Destination::Web);
+                assert_eq!(link.target, "https://example.org");
+            } else {
+                assert!(link.is_none());
+                assert!(tab.dirty());
+            }
+        }
     }
 
     #[test]
@@ -304,7 +914,7 @@ mod interaction {
         tab.note.text = "π **go** [[Target|read me]]".to_owned();
         let ctx = Context::default();
         let mut editor = Editor::default();
-        let (shape, _) = render(&ctx, &mut editor, tab, vec![]);
+        let (shape, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
         let at = tab
             .note
             .text
@@ -330,9 +940,10 @@ mod interaction {
             &ctx,
             &mut editor,
             tab,
+            &ws.vault,
             vec![Event::PointerMoved(pos), button(true)],
         );
-        let (_, link) = render(&ctx, &mut editor, tab, vec![button(false)]);
+        let (_, link) = render(&ctx, &mut editor, tab, &ws.vault, vec![button(false)]);
         assert_eq!(link.unwrap().target, "Target");
     }
 }

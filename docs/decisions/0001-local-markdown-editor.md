@@ -5,10 +5,9 @@ Accepted on 2026-12-29
 ## Context
 
 A writer should be able to open an existing folder, follow a link to a related
-note and edit both files offline. Formatting should appear as soon as the writer
-completes a Markdown construct. A folder with thousands of notes should cost
-little memory until the writer opens those notes. The desktop targets are macOS,
-Windows and Linux.
+note and edit both files offline. Keep the line under construction readable as
+Markdown and render it when the writer presses Return. A folder with thousands of notes should cost
+little memory until the writer opens those notes. The MVP targets macOS. Other desktop platforms are deferred.
 
 ## Decision
 
@@ -25,8 +24,14 @@ network, account, background service or JavaScript runtime.
 - Resolve relative Markdown links from the source file. For wiki links, try a
   sibling first, then a vault-relative path, then a unique filename. Ambiguous
   or out-of-vault targets must never silently open a different file.
-- Keep one editable buffer per open path. Selecting an open note focuses its
-  existing tab. Closing it releases the buffer and its undo history.
+- Dispatch web links separately from vault resolution. Only HTTP and HTTPS
+  addresses go to the system browser. Use the macOS file viewer API to reveal
+  a checked vault or note location in Finder.
+- The sidebar is the file switcher. Keep the vault tree collapsible and
+  virtualize visible rows. Show individually opened external files above it.
+  Resolve saves, links and images for those files from their parent folders
+  without indexing unrelated directories. Keep one editable buffer per file.
+  Closing a note releases the buffer and its undo history.
 - Debounce writes. Check the previous on-disk content before saving, stage the
   updated bytes in the same directory and replace the file atomically. Keep
   unsaved text open on failure. The content check detects ordinary external
@@ -40,6 +45,16 @@ the original string authoritative for editing, saving, undo and copying. In
 live mode, hide completed delimiters with one zero-width glyph per source
 character, retain newlines and expose syntax for editing. Source mode shows
 every character. Test character positions with non-ASCII text.
+
+Keep the draft line per note independently of autosave. Mask that line with
+the same number of bytes during parsing so an unfinished fence or link cannot
+change surrounding content. Preserve each source character's cursor slot in
+the rendered layout. Use the effective light or dark palette for syntax and
+selection. Highlight fenced code with bundled syntect definitions and copy
+only the body. In Live, a standalone typed opening fence inserts its closing
+fence and puts the caret in the body. Local PNG and JPEG previews decode on a background thread with
+file, pixel and count limits. Attachments use relative links and never
+overwrite an existing file.
 
 Interpret only paired inline color spans from a small fixed palette. Treat all
 other HTML as literal text. Never evaluate scripts, general CSS, remote images

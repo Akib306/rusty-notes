@@ -4,23 +4,31 @@ use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
 
 use crate::{
     editor::{self, Editor, Format},
-    markdown::Link,
+    markdown::{Destination, Link},
     session, ui,
     workspace::Workspace,
 };
 
 pub enum Action {
     PickVault,
+    PickFile,
     Sidebar,
+    Appearance(egui::ThemePreference),
     Find,
     Refresh,
     Open(PathBuf),
+    #[cfg(target_os = "macos")]
+    Reveal(Option<PathBuf>),
+    CopyPath(Option<PathBuf>),
     Follow(Link),
     Select(usize),
     Close(usize),
     Save,
     Source,
     Format(Format),
+    InsertImage,
+    DropFiles(Vec<PathBuf>),
+    PasteImage(std::sync::Arc<egui::ColorImage>),
     Prompt(Prompt),
     Dismiss,
 }
@@ -71,13 +79,17 @@ impl App {
                     let next = session::open(&path)?;
                     if let Some(ws) = &self.workspace {
                         for tab in &ws.tabs {
-                            editor::forget(ctx, &tab.note.path);
+                            editor::forget(ctx, &tab.key());
                         }
                     }
                     let remembered = session::remember(&next.vault.root);
                     *self = Self::new(Ok(next));
                     remembered?;
                 }
+            }
+            Action::Appearance(theme) => {
+                ctx.set_theme(theme);
+                session::remember_appearance(theme)?;
             }
             Action::Sidebar => self.show_sidebar = !self.show_sidebar,
             Action::Find => {
@@ -91,26 +103,59 @@ impl App {
                     return Ok(());
                 };
                 match action {
+                    Action::PickFile => {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .set_title("Open Markdown file")
+                            .add_filter("Markdown", &["md", "markdown"])
+                            .pick_file()
+                        {
+                            ws.open_file(&file)?;
+                            self.sidebar.reveal(ws);
+                            self.editor.focus = true;
+                        }
+                    }
                     Action::Refresh => {
                         ws.vault.refresh()?;
-                        self.sidebar.refilter(ws);
+                        self.editor = Editor::default();
+                        self.sidebar.rebuild(ws);
                     }
                     Action::Open(path) => {
                         ws.open(&path)?;
+                        self.sidebar.reveal(ws);
                         self.editor.focus = true;
                     }
+                    #[cfg(target_os = "macos")]
+                    Action::Reveal(path) => {
+                        crate::macos::reveal(&ws.location(path.as_deref())?)?;
+                    }
+                    Action::CopyPath(path) => {
+                        let absolute = ws.location(path.as_deref())?;
+                        ctx.copy_text(absolute.to_string_lossy().into_owned());
+                    }
                     Action::Follow(link) => {
-                        ws.follow(&link.target, link.wiki)?;
+                        if link.destination == Destination::Web {
+                            #[cfg(target_os = "macos")]
+                            return crate::macos::open_web(&link.target);
+                            #[cfg(not(target_os = "macos"))]
+                            return Err(io::Error::other("Browser links require macOS."));
+                        }
+                        ws.follow(&link.target, link.destination == Destination::Wiki)?;
+                        self.sidebar.reveal(ws);
                         self.editor.focus = true;
                     }
                     Action::Select(index) => {
                         ws.active = index;
+                        self.sidebar.reveal(ws);
                         self.editor.focus = true;
                     }
                     Action::Close(index) => {
-                        let path = ws.tabs[index].note.path.clone();
+                        let path = ws.tabs[index].key().into_owned();
                         let closing_active = index == ws.active;
                         ws.close(index)?;
+                        self.sidebar.reveal(ws);
+                        if ws.current().is_none() {
+                            self.show_sidebar = true;
+                        }
                         if closing_active {
                             self.editor = Editor::default();
                         }
@@ -121,6 +166,41 @@ impl App {
                         if let Some(tab) = ws.tabs.get_mut(ws.active) {
                             tab.source = !tab.source;
                             self.editor.focus = true;
+                        }
+                    }
+                    Action::InsertImage => {
+                        if let Some(files) = rfd::FileDialog::new()
+                            .set_title("Insert images")
+                            .add_filter("Images", &["png", "jpg", "jpeg"])
+                            .pick_files()
+                        {
+                            self.action(ctx, Action::DropFiles(files))?;
+                        }
+                    }
+                    Action::DropFiles(files) => {
+                        for file in files {
+                            if crate::vault::is_markdown(&file) {
+                                ws.open_file(&file)?;
+                                self.sidebar.reveal(ws);
+                                self.editor.focus = true;
+                            } else if let Some(tab) = ws.tabs.get_mut(ws.active) {
+                                let markup = crate::images::import(
+                                    tab.folder(&ws.vault),
+                                    &tab.note.path,
+                                    &file,
+                                )?;
+                                editor::insert_image(ctx, tab, &markup);
+                            }
+                        }
+                    }
+                    Action::PasteImage(image) => {
+                        if let Some(tab) = ws.tabs.get_mut(ws.active) {
+                            let markup = crate::images::paste(
+                                tab.folder(&ws.vault),
+                                &tab.note.path,
+                                &image,
+                            )?;
+                            editor::insert_image(ctx, tab, &markup);
                         }
                     }
                     Action::Format(format) => {
@@ -139,11 +219,11 @@ impl App {
         let Some(ws) = &mut self.workspace else {
             return Ok(());
         };
-        let previous = ws.current().map(|tab| tab.note.path.clone());
+        let previous = ws.current().map(|tab| tab.key().into_owned());
         match kind {
             Prompt::New | Prompt::SaveCopy => {
                 ws.create(name, kind == Prompt::SaveCopy)?;
-                self.sidebar.clear();
+                self.sidebar.reveal(ws);
             }
             Prompt::Reload => ws.reload()?,
         }
@@ -158,6 +238,11 @@ impl App {
     }
 
     fn shortcut(&self, ctx: &Context) -> Option<Action> {
+        if self.workspace.is_some()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O))
+        {
+            return Some(Action::PickFile);
+        }
         let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
         if pressed(Key::O) {
             return Some(Action::PickVault);
@@ -201,14 +286,32 @@ impl App {
         } else {
             None
         };
+        if self.dialog.is_none() && action.is_none() {
+            let focused = self.editor.focused(&ctx);
+            action = ctx.input(|i| {
+                if !i.raw.dropped_files.is_empty() {
+                    let files: Vec<_> = i
+                        .raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| f.path().to_path_buf())
+                        .collect();
+                    return (!files.is_empty()).then_some(Action::DropFiles(files));
+                }
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PasteImage(image) if focused => {
+                        Some(Action::PasteImage(image.clone()))
+                    }
+                    _ => None,
+                })
+            });
+        }
         if self.show_sidebar {
             self.sidebar.show(ui, self.workspace.as_ref(), &mut action);
         }
-        ui::tabs(ui, self.workspace.as_ref(), !self.show_sidebar, &mut action);
         let tab = self.workspace.as_ref().and_then(Workspace::current);
-        if let Some(tab) = tab {
-            ui::toolbar(ui, tab, &mut action);
-            ui::status(ui, tab);
+        if tab.is_some() || !self.show_sidebar {
+            ui::toolbar(ui, tab, !self.show_sidebar, &mut action);
         }
         if let Some(message) = tab.and_then(|tab| tab.save_error.as_deref()) {
             ui::notice(ui, message, true, &mut action);
@@ -239,6 +342,20 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &Context, input: &mut egui::RawInput) {
+        for event in &mut input.events {
+            if let egui::Event::PointerButton {
+                button, modifiers, ..
+            } = event
+                && modifiers.ctrl
+                && *button == egui::PointerButton::Primary
+            {
+                *button = egui::PointerButton::Secondary;
+            }
+        }
+    }
+
     // eframe calls logic even when minimized. Autosave must keep working
     // without drawing the editor, and status labels see the result immediately.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
@@ -284,7 +401,7 @@ mod tests {
         }
     }
 
-    fn frame(app: &mut App, ctx: &Context, events: Vec<Event>) {
+    fn frame(app: &mut App, ctx: &Context, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 490.))),
             events,
@@ -292,6 +409,244 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| app.draw(ui));
         output.textures_delta.clear();
+        output
+    }
+
+    fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == label
+                {
+                    return Some(text.pos + text.galley.size() * 0.5);
+                }
+                None
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    }
+
+    fn click(
+        app: &mut App,
+        ctx: &Context,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) -> egui::FullOutput {
+        let event = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(app, ctx, vec![Event::PointerMoved(pos), event(true)]);
+        frame(app, ctx, vec![event(false)])
+    }
+
+    fn copied(output: &egui::FullOutput) -> Option<&str> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn toolbar_contains_word_count_and_save_without_a_tab_strip_or_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Example.md");
+        fs::write(&path, "Two words").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(&path));
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let count = label_position(&output, "2 words");
+        let format = label_position(&output, egui_phosphor::regular::TEXT_B);
+        assert!((count.y - format.y).abs() < 3.0 && count.y < 49.0);
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(!labels.contains(&"Example.md") && !labels.contains(&"Saved locally"));
+        assert_eq!(labels.iter().filter(|s| **s == "Example").count(), 1);
+        let tab = &mut app.workspace.as_mut().unwrap().tabs[0];
+        tab.note.text.push_str(" more");
+        tab.changed();
+        let output = frame(&mut app, &ctx, vec![]);
+        let save = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == egui_phosphor::regular::CIRCLE_DASHED
+                        && t.pos.x > 600.0 =>
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        click(&mut app, &ctx, save, egui::PointerButton::Primary);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Two words more");
+    }
+
+    #[test]
+    fn sidebar_switches_between_nested_and_dropped_notes_and_collapses_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("Separate.md");
+        fs::write(&path, "outside").unwrap();
+        fs::create_dir_all(dir.path().join("Ideas/Plans")).unwrap();
+        fs::write(dir.path().join("Ideas/Plans/Trip.md"), "inside").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(dir.path()));
+        app.action(&ctx, Action::DropFiles(vec![path.clone()]))
+            .unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let separate = label_position(&output, "Separate");
+        let ideas = label_position(&output, "Ideas");
+        let plans = label_position(&output, "Plans");
+        let trip = label_position(&output, "Trip");
+        assert!(separate.y < ideas.y && ideas.x < plans.x && plans.x < trip.x);
+        click(&mut app, &ctx, ideas, egui::PointerButton::Primary);
+        let folded = frame(&mut app, &ctx, vec![]);
+        assert!(
+            !folded
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Trip"))
+        );
+        click(&mut app, &ctx, ideas, egui::PointerButton::Primary);
+        frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, trip, egui::PointerButton::Primary);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().current().unwrap().note.text,
+            "inside"
+        );
+        click(&mut app, &ctx, separate, egui::PointerButton::Primary);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().current().unwrap().note.text,
+            "outside"
+        );
+        frame(&mut app, &ctx, vec![press(Key::W, Modifiers::COMMAND)]);
+        let ws = app.workspace.as_ref().unwrap();
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.current().unwrap().note.text, "inside");
+        assert_eq!(fs::read_to_string(path).unwrap(), "outside");
+    }
+
+    #[test]
+    fn right_click_targets_the_vault_or_specific_inactive_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("My vault");
+        fs::create_dir_all(root.join("Ideas")).unwrap();
+        fs::write(root.join("Welcome.md"), "# Welcome").unwrap();
+        fs::write(root.join("Ideas/Two.md"), "# Two").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(&root));
+        frame(&mut app, &ctx, vec![]);
+        for (label, path) in [
+            ("My vault", root.clone()),
+            ("Two", root.join("Ideas/Two.md")),
+        ] {
+            let output = frame(&mut app, &ctx, vec![]);
+            let pos = label_position(&output, label);
+            click(&mut app, &ctx, pos, egui::PointerButton::Secondary);
+            let menu = frame(&mut app, &ctx, vec![]);
+            #[cfg(target_os = "macos")]
+            label_position(&menu, "Show in Finder");
+            let result = click(
+                &mut app,
+                &ctx,
+                label_position(&menu, "Copy Path"),
+                egui::PointerButton::Primary,
+            );
+            assert_eq!(copied(&result), path.canonicalize().unwrap().to_str());
+            assert_eq!(app.workspace.as_ref().unwrap().tabs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn code_controls_copy_the_body_and_update_only_the_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Sample.md");
+        fs::write(&path, "# 🌏\n\n```rust\nlet x = 1;\n```").unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(&path));
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let result = click(
+            &mut app,
+            &ctx,
+            label_position(&output, "Copy"),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(copied(&result), Some("let x = 1;"));
+        assert!(!app.workspace.as_ref().unwrap().current().unwrap().dirty());
+        click(
+            &mut app,
+            &ctx,
+            label_position(&output, "Rust"),
+            egui::PointerButton::Primary,
+        );
+        let menu = frame(&mut app, &ctx, vec![]);
+        click(
+            &mut app,
+            &ctx,
+            label_position(&menu, "C++"),
+            egui::PointerButton::Primary,
+        );
+        let tab = app.workspace.as_ref().unwrap().current().unwrap();
+        assert!(tab.dirty());
+        assert_eq!(tab.note.text, "# 🌏\n\n```cpp\nlet x = 1;\n```");
+    }
+
+    #[test]
+    fn image_paste_is_stored_only_when_the_editor_has_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(dir.path()));
+        app.submit(&ctx, Prompt::New, "Note").unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let image =
+            Event::PasteImage(egui::ColorImage::filled([10, 10], egui::Color32::RED).into());
+        frame(&mut app, &ctx, vec![image.clone()]);
+        let text = app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .note
+            .text
+            .clone();
+        assert!(text.starts_with("# Note\n\n![Image](Attachments/"));
+        assert_eq!(
+            fs::read_dir(dir.path().join("Attachments"))
+                .unwrap()
+                .count(),
+            1
+        );
+        frame(&mut app, &ctx, vec![press(Key::P, Modifiers::COMMAND)]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![image]);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().current().unwrap().note.text,
+            text
+        );
     }
 
     #[test]

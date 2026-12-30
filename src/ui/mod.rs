@@ -1,5 +1,7 @@
 mod sidebar;
 
+use std::path::Path;
+
 use eframe::egui::{
     self, Align, Button, Color32, Context, FontId, Frame, Id, Layout, Margin, Panel, Response,
     RichText, ScrollArea, Stroke, TextEdit, Ui, vec2,
@@ -10,16 +12,11 @@ pub use sidebar::Sidebar;
 use crate::{
     app::{Action, Prompt},
     editor::{Editor, Format},
-    markdown::{ACCENT, COLORS, INK, MUTED},
+    theme::{self, COLOR_NAMES, Palette, colors},
     vault::title,
     workspace::{Tab, Workspace},
 };
 
-const PAPER: Color32 = Color32::WHITE;
-const SURFACE: Color32 = Color32::from_rgb(247, 247, 250);
-const SELECTED: Color32 = Color32::from_rgb(234, 231, 253);
-const BORDER: Color32 = Color32::from_rgb(227, 227, 234);
-const GRAY: Color32 = Color32::from_rgb(78, 81, 98);
 const CMD: &str = if cfg!(target_os = "macos") {
     "⌘"
 } else {
@@ -49,8 +46,8 @@ pub fn configure(ctx: &Context) {
         vec!["phosphor".into()],
     );
     ctx.set_fonts(fonts);
-    ctx.set_theme(egui::Theme::Light);
-    ctx.global_style_mut(|style| {
+    ctx.all_styles_mut(|style| {
+        let p = theme::palette(style.visuals.dark_mode);
         style.spacing.item_spacing = vec2(6.0, 6.0);
         style.spacing.button_padding = vec2(7.0, 5.0);
         style
@@ -60,12 +57,18 @@ pub fn configure(ctx: &Context) {
             .text_styles
             .insert(egui::TextStyle::Button, FontId::proportional(14.0));
         let visuals = &mut style.visuals;
-        visuals.panel_fill = PAPER;
-        visuals.window_fill = PAPER;
-        visuals.selection.bg_fill = Color32::from_rgb(215, 208, 255);
-        visuals.selection.stroke = Stroke::new(1.5, ACCENT);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK);
+        visuals.panel_fill = p.paper;
+        visuals.window_fill = p.paper;
+        visuals.selection.bg_fill = p.selection;
+        visuals.weak_text_color = Some(p.muted);
+        visuals.text_cursor.stroke = Stroke::new(1.5, p.accent);
+        visuals.window_stroke = Stroke::new(1.0, p.border);
+        visuals.extreme_bg_color = p.surface;
+        visuals.faint_bg_color = p.surface;
+        visuals.hyperlink_color = p.accent;
+        visuals.selection.stroke = Stroke::new(1.5, p.accent);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
         let widgets = &mut visuals.widgets;
         for w in [
             &mut widgets.active,
@@ -75,11 +78,11 @@ pub fn configure(ctx: &Context) {
             w.bg_stroke = Stroke::NONE;
             w.corner_radius = 6.into();
             w.expansion = 0.0;
-            w.fg_stroke = Stroke::new(1.0, GRAY);
+            w.fg_stroke = Stroke::new(1.0, p.secondary);
         }
-        widgets.inactive.weak_bg_fill = SURFACE;
-        widgets.hovered.weak_bg_fill = Color32::from_rgb(234, 235, 241);
-        widgets.active.weak_bg_fill = SELECTED;
+        widgets.inactive.weak_bg_fill = p.surface;
+        widgets.hovered.weak_bg_fill = p.hover;
+        widgets.active.weak_bg_fill = p.selected;
     });
 }
 
@@ -87,7 +90,7 @@ fn icon_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("phosphor".into()))
 }
 
-fn symbol(glyph: &str, size: f32, color: Color32) -> RichText {
+pub(crate) fn symbol(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).font(icon_font(size)).color(color)
 }
 
@@ -99,20 +102,59 @@ fn strong(text: impl Into<String>, size: f32, color: Color32) -> RichText {
     label(text, size, color).variation("wght", 620.0)
 }
 
-fn primary(text: impl Into<String>) -> Button<'static> {
-    Button::new(strong(text, 14.0, PAPER))
-        .fill(ACCENT)
+fn primary(p: &Palette, text: impl Into<String>) -> Button<'static> {
+    Button::new(strong(text, 14.0, p.paper))
+        .fill(p.accent)
         .corner_radius(7)
         .min_size(vec2(104.0, 34.0))
 }
 
 fn tool(ui: &mut Ui, glyph: &str, tip: impl Into<String>) -> Response {
+    let p = colors(ui);
     ui.add(
-        Button::new(symbol(glyph, 18.0, GRAY))
-            .min_size(vec2(30.0, 30.0))
+        Button::new(symbol(glyph, 18.0, p.secondary))
+            .min_size(vec2(26.0, 30.0))
             .frame_when_inactive(false),
     )
     .on_hover_text(tip.into())
+}
+
+fn location_menu(
+    response: &Response,
+    note: Option<&Path>,
+    open: Option<usize>,
+    action: &mut Option<Action>,
+) {
+    response.context_menu(|ui| {
+        let p = colors(ui);
+        ui.set_min_width(158.0);
+        #[cfg(target_os = "macos")]
+        if ui
+            .button((
+                symbol(icon::FOLDER_OPEN, 17.0, p.secondary),
+                "Show in Finder",
+            ))
+            .clicked()
+        {
+            *action = Some(Action::Reveal(note.map(Path::to_owned)));
+            ui.close();
+        }
+        if ui
+            .button((symbol(icon::COPY, 17.0, p.secondary), "Copy Path"))
+            .clicked()
+        {
+            *action = Some(Action::CopyPath(note.map(Path::to_owned)));
+            ui.close();
+        }
+        if let Some(index) = open
+            && ui
+                .button((symbol(icon::X, 17.0, p.secondary), "Close note"))
+                .clicked()
+        {
+            *action = Some(Action::Close(index));
+            ui.close();
+        }
+    });
 }
 
 fn row(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
@@ -126,107 +168,26 @@ fn row(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-pub fn tabs(ui: &mut Ui, ws: Option<&Workspace>, collapsed: bool, action: &mut Option<Action>) {
-    Panel::top("tabs")
-        .exact_size(46.0)
-        .frame(
-            Frame::NONE
-                .fill(SURFACE)
-                .inner_margin(Margin::symmetric(12, 0)),
-        )
-        .show(ui, |ui| {
-            row(ui, 46.0, |ui| {
-                if collapsed && tool(ui, icon::SIDEBAR_SIMPLE, "Show sidebar").clicked() {
-                    *action = Some(Action::Sidebar);
-                }
-                let Some(ws) = ws else {
-                    return;
-                };
-                ScrollArea::horizontal()
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            for (index, tab) in ws.tabs.iter().enumerate() {
-                                let active = index == ws.active;
-                                let name = title(&tab.note.path);
-                                let text: String = if name.chars().count() > 23 {
-                                    format!("{}…", name.chars().take(22).collect::<String>())
-                                } else {
-                                    name.into_owned()
-                                };
-                                let color = if active { INK } else { GRAY };
-                                let mark = if tab.save_error.is_some() {
-                                    icon::WARNING_CIRCLE
-                                } else if tab.dirty() {
-                                    icon::CIRCLE
-                                } else {
-                                    icon::FILE_TEXT
-                                };
-                                let frame = Frame::NONE
-                                    .fill(if active { PAPER } else { Color32::TRANSPARENT })
-                                    .corner_radius(7)
-                                    .inner_margin(Margin::symmetric(4, 1));
-                                let group = frame.show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-                                    let response = ui
-                                        .add(
-                                            Button::new((
-                                                symbol(
-                                                    mark,
-                                                    16.0,
-                                                    if active { ACCENT } else { MUTED },
-                                                ),
-                                                strong(text, 13.0, color),
-                                            ))
-                                            .frame_when_inactive(false)
-                                            .min_size(vec2(80.0, 30.0)),
-                                        )
-                                        .on_hover_text(tab.note.path.to_string_lossy());
-                                    if response.clicked() {
-                                        *action = Some(Action::Select(index));
-                                    }
-                                    if ui
-                                        .add(
-                                            Button::new(symbol(icon::X, 13.0, MUTED))
-                                                .frame_when_inactive(false),
-                                        )
-                                        .on_hover_text("Close note")
-                                        .clicked()
-                                        || response.middle_clicked()
-                                    {
-                                        *action = Some(Action::Close(index));
-                                    }
-                                });
-                                if active
-                                    && ui.data_mut(|d| d.get_temp::<usize>(ui.scope_id()))
-                                        != Some(index)
-                                {
-                                    group.response.scroll_to_me(None);
-                                    ui.data_mut(|d| d.insert_temp(ui.scope_id(), index));
-                                }
-                            }
-                            if tool(ui, icon::PLUS, format!("New note  {CMD}N")).clicked() {
-                                *action = Some(Action::Prompt(Prompt::New));
-                            }
-                        });
-                    });
-            });
-        });
-}
-
-pub fn toolbar(ui: &mut Ui, tab: &Tab, action: &mut Option<Action>) {
+pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Option<Action>) {
+    let p = colors(ui);
     Panel::top("format tools")
         .exact_size(49.0)
         .frame(
             Frame::NONE
-                .fill(PAPER)
+                .fill(p.paper)
                 .inner_margin(Margin::symmetric(16, 0)),
         )
         .show(ui, |ui| {
             row(ui, 49.0, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                let narrow = ui.available_width() < 490.0;
+                ui.spacing_mut().item_spacing.x = if narrow { 0.0 } else { 2.0 };
+                if narrow {
+                    ui.spacing_mut().button_padding.x = 3.0;
+                }
+                if collapsed && tool(ui, icon::SIDEBAR_SIMPLE, "Show sidebar").clicked() {
+                    *action = Some(Action::Sidebar);
+                }
+                let Some(tab) = tab else { return };
                 for (glyph, hint, op) in [
                     (icon::TEXT_B, format!("Bold  {CMD}B"), Format::Bold),
                     (icon::TEXT_ITALIC, format!("Italic  {CMD}I"), Format::Italic),
@@ -236,21 +197,31 @@ pub fn toolbar(ui: &mut Ui, tab: &Tab, action: &mut Option<Action>) {
                         Format::Strike,
                     ),
                     (icon::CODE, "Inline code".into(), Format::Code),
-                    (icon::LINK, format!("Link to a note  {CMD}K"), Format::Link),
+                    (icon::CODE_BLOCK, "Code block".into(), Format::CodeBlock),
+                    (
+                        icon::LINK,
+                        format!("Link to a note or website  {CMD}K"),
+                        Format::Link,
+                    ),
                 ] {
                     if tool(ui, glyph, hint).clicked() {
                         *action = Some(Action::Format(op));
                     }
                 }
+                if tool(ui, icon::IMAGE, "Insert image").clicked() {
+                    *action = Some(Action::InsertImage);
+                }
                 let button = tool(ui, icon::TEXT_A_UNDERLINE, "Text color");
                 egui::Popup::menu(&button).show(|ui| {
                     ui.set_min_width(122.0);
-                    for (name, color) in std::iter::once(("default", INK)).chain(COLORS) {
+                    for (name, color) in std::iter::once(("default", p.ink))
+                        .chain(COLOR_NAMES.into_iter().zip(p.colors))
+                    {
                         if ui
                             .add(
                                 Button::new((
                                     symbol(icon::TEXT_AA, 17.0, color),
-                                    label(name, 14.0, INK),
+                                    label(name, 14.0, p.ink),
                                 ))
                                 .frame_when_inactive(false),
                             )
@@ -264,22 +235,62 @@ pub fn toolbar(ui: &mut Ui, tab: &Tab, action: &mut Option<Action>) {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (glyph, state, color) = if tab.save_error.is_some() {
+                        (icon::WARNING_CIRCLE, "Save failed", p.colors[3])
+                    } else if tab.dirty() {
+                        (icon::CIRCLE_DASHED, "Unsaved changes", p.muted)
+                    } else {
+                        (icon::CHECK_CIRCLE, "Saved locally", p.colors[1])
+                    };
+                    if ui
+                        .add(
+                            Button::new(symbol(glyph, 17.0, color))
+                                .min_size(vec2(27.0, 30.0))
+                                .frame_when_inactive(false),
+                        )
+                        .on_hover_text(format!("{state} · Save now  {CMD}S"))
+                        .clicked()
+                    {
+                        *action = Some(Action::Save);
+                    }
+                    let count = if tab.words == 1 {
+                        "1 word".into()
+                    } else {
+                        format!("{} words", tab.words)
+                    };
+                    ui.label(label(count, 12.0, p.muted));
+                    ui.add_space(if narrow { 5.0 } else { 12.0 });
+                    if ui.available_width() < 72.0 {
+                        let (glyph, title) = if tab.source {
+                            (icon::BOOK_OPEN, "Live")
+                        } else {
+                            (icon::CODE_SIMPLE, "Source")
+                        };
+                        if tool(ui, glyph, format!("Switch to {title}  {CMD}E")).clicked() {
+                            *action = Some(Action::Source);
+                        }
+                        return;
+                    }
+                    let compact = ui.available_width() < 159.0;
                     for (source, glyph, name) in [
                         (true, icon::CODE_SIMPLE, "Source"),
                         (false, icon::BOOK_OPEN, "Live"),
                     ] {
                         let selected = tab.source == source;
-                        let color = if selected { ACCENT } else { MUTED };
-                        let mut button =
+                        let color = if selected { p.accent } else { p.muted };
+                        let mut button = if compact {
+                            Button::new(symbol(glyph, 17.0, color)).min_size(vec2(32.0, 30.0))
+                        } else {
                             Button::new((symbol(glyph, 15.0, color), strong(name, 13.0, color)))
-                                .min_size(vec2(66.0, 29.0))
-                                .frame_when_inactive(false);
+                                .min_size(vec2(66.0, 30.0))
+                        }
+                        .frame_when_inactive(false);
                         if selected {
-                            button = button.fill(SELECTED).frame_when_inactive(true);
+                            button = button.fill(p.selected).frame_when_inactive(true);
                         }
                         if ui
                             .add(button)
-                            .on_hover_text(format!("Toggle source  {CMD}E"))
+                            .on_hover_text(format!("{name} view  {CMD}E"))
                             .clicked()
                             && !selected
                         {
@@ -291,51 +302,12 @@ pub fn toolbar(ui: &mut Ui, tab: &Tab, action: &mut Option<Action>) {
         });
 }
 
-pub fn status(ui: &mut Ui, tab: &Tab) {
-    Panel::bottom("status")
-        .exact_size(34.0)
-        .frame(
-            Frame::NONE
-                .fill(PAPER)
-                .inner_margin(Margin::symmetric(20, 0)),
-        )
-        .show(ui, |ui| {
-            row(ui, 34.0, |ui| {
-                let (glyph, state, color) = if tab.save_error.is_some() {
-                    (icon::WARNING_CIRCLE, "Save failed", COLORS[3].1)
-                } else if tab.dirty() {
-                    (icon::CIRCLE_DASHED, "Unsaved changes", MUTED)
-                } else {
-                    (icon::CHECK_CIRCLE, "Saved locally", COLORS[1].1)
-                };
-                ui.label(symbol(glyph, 15.0, color));
-                ui.label(label(state, 12.0, MUTED));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let count = if tab.words == 1 {
-                        "1 word".into()
-                    } else {
-                        format!("{} words", tab.words)
-                    };
-                    ui.label(label(count, 12.0, MUTED));
-                    ui.label(label("·", 13.0, MUTED));
-                    ui.add(
-                        egui::Label::new(label(tab.note.path.to_string_lossy(), 12.0, MUTED))
-                            .truncate(),
-                    );
-                });
-            });
-        });
-}
-
 pub fn notice(ui: &mut Ui, message: &str, conflict: bool, action: &mut Option<Action>) {
+    let p = colors(ui);
     Panel::top("notice")
-        .frame(
-            Frame::NONE
-                .fill(Color32::from_rgb(255, 246, 233))
-                .inner_margin(12),
-        )
+        .frame(Frame::NONE.fill(p.notice_bg).inner_margin(12))
         .show(ui, |ui| {
-            ui.label(label(message, 14.0, Color32::from_rgb(137, 65, 18)));
+            ui.label(label(message, 14.0, p.notice));
             ui.horizontal(|ui| {
                 if conflict {
                     if ui.button("Save a copy").clicked() {
@@ -360,28 +332,34 @@ pub fn document(
     editor: &mut Editor,
     action: &mut Option<Action>,
 ) {
+    let p = colors(ui);
     egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(PAPER))
+        .frame(Frame::NONE.fill(p.paper))
         .show(ui, |ui| {
             let connected = ws.is_some();
-            if let Some(tab) = ws.and_then(|ws| ws.tabs.get_mut(ws.active)) {
+            if let Some(ws) = ws
+                && let Some(tab) = ws.tabs.get_mut(ws.active)
+            {
                 ScrollArea::vertical()
-                    .id_salt(("scroll", &tab.note.path))
+                    .id_salt(("scroll", tab.key()))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let margin = ((ui.available_width() - 710.0) / 2.0).max(26.0) as i8;
-                        Frame::NONE
-                            .inner_margin(Margin::symmetric(margin, 39))
-                            .show(ui, |ui| {
-                                if let Some(link) = editor.show(ui, tab) {
-                                    *action = Some(Action::Follow(link));
-                                }
-                            });
+                        let margin = ((ui.available_width() - 710.0) / 2.0).max(26.0);
+                        let rect = ui.available_rect_before_wrap().shrink2(vec2(margin, 0.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(0, 33))
+                                .show(ui, |ui| {
+                                    if let Some(link) = editor.show(ui, tab, &ws.vault) {
+                                        *action = Some(Action::Follow(link));
+                                    }
+                                });
+                        });
                     });
             } else {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.3);
-                    ui.label(symbol(icon::NOTE_PENCIL, 44.0, ACCENT));
+                    ui.label(symbol(icon::NOTE_PENCIL, 44.0, p.accent));
                     ui.label(strong(
                         if connected {
                             "Ready to write"
@@ -389,7 +367,7 @@ pub fn document(
                             "Open a vault"
                         },
                         25.0,
-                        INK,
+                        p.ink,
                     ));
                     ui.label(label(
                         if connected {
@@ -398,10 +376,10 @@ pub fn document(
                             "Choose a folder for your Markdown notes."
                         },
                         14.0,
-                        MUTED,
+                        p.muted,
                     ));
                     ui.add_space(12.0);
-                    if connected && ui.add(primary("New note")).clicked() {
+                    if connected && ui.add(primary(p, "New note")).clicked() {
                         *action = Some(Action::Prompt(Prompt::New));
                     }
                     if ui.button("Open vault").clicked() {
@@ -443,8 +421,9 @@ impl Dialog {
                     .corner_radius(14),
             )
             .show(ctx, |ui| {
+                let p = colors(ui);
                 ui.set_width(338.0);
-                ui.label(strong(heading, 21.0, INK));
+                ui.label(strong(heading, 21.0, p.ink));
                 ui.add_space(6.0);
                 if self.kind == Prompt::Reload {
                     ui.label("This discards unsaved edits and reopens the file from disk.");
@@ -455,9 +434,9 @@ impl Dialog {
                             .desired_width(f32::INFINITY)
                             .frame(
                                 Frame::NONE
-                                    .fill(SURFACE)
+                                    .fill(p.surface)
                                     .inner_margin(10)
-                                    .stroke(Stroke::new(1.0, BORDER))
+                                    .stroke(Stroke::new(1.0, p.border))
                                     .corner_radius(6),
                             ),
                     );
@@ -470,18 +449,18 @@ impl Dialog {
                     ui.label(label(
                         "Use a slash for folders, like Projects/Ideas.",
                         13.0,
-                        MUTED,
+                        p.muted,
                     ));
                 }
                 if let Some(message) = &self.error {
-                    ui.colored_label(COLORS[3].1, message);
+                    ui.colored_label(p.colors[3], message);
                 }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             self.kind == Prompt::Reload || !self.name.trim().is_empty(),
-                            primary(submit),
+                            primary(p, submit),
                         )
                         .clicked()
                     {

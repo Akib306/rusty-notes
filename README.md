@@ -1,21 +1,33 @@
 # Rusty Notes
 
-A local Markdown notebook for macOS, Windows and Linux. Open a folder, edit
-its files directly and follow links between notes in tabs. The app runs
+A local Markdown notebook for macOS. Open a folder, edit
+its files directly and switch notes from the sidebar. Editing works
 offline. It needs no account, server, database or sync service.
 
 ## Start writing
 
 Use **Open vault** to choose a folder. An empty folder works too. Rusty Notes
 looks for UTF-8 `.md` and `.markdown` files in the folder and its subfolders.
-Dot-prefixed entries and symbolic links are skipped. The sidebar searches
-filenames and folder names. Press Enter to open the first match.
+Dot-prefixed entries and symbolic links are skipped. Click a folder in the
+sidebar to expand or collapse it. Search checks filenames and folder names,
+including collapsed folders. Press Return to open the first match.
+
+To work on a Markdown file without switching vaults, press **⇧⌘O**, click
+the file button next to **New note**, or drop the file into the window.
+Files outside the vault appear above its tree and save in their original
+locations. Their relative links and attachments use their own parent folder.
+Hover over an open note and click the close button to release it. Closing a
+vault note leaves it in the tree.
 
 With no folder selected, the first launch creates two editable starter notes
 in the app's **My notes** folder. Click **Writing guide** in the Welcome note
 to try a link. Hover over the vault name in the sidebar to see the full path.
-Choosing a vault remembers its path for the next launch. Rusty Notes keeps
-this preference and its starter files outside your own vaults.
+Right-click or Control-click the vault name or a note to **Show in
+Finder** or **Copy Path**. The chosen vault is remembered for the next launch.
+
+Use the appearance button next to **Open vault** to choose **Use system**,
+**Light** or **Dark**. By default the app follows macOS. Rusty Notes saves
+your choice outside the vault.
 
 Use **New note** and enter a title. A name like `Projects/Launch` creates
 `Projects/Launch.md` and any missing folders. Existing files are protected.
@@ -23,16 +35,44 @@ Use **New note** and enter a title. A name like `Projects/Launch` creates
 ## Live Markdown
 
 Type `# ` for a heading, `**bold**`, `_italic_`, `~~strikethrough~~` or
-inline code with backticks. Lists, task markers, quotes and code blocks also
-have live styling. Put the caret inside formatted text to reveal its inline
-syntax. **Source** shows the complete Markdown. Copying preserves the source.
+inline code with backticks. The line you type stays in Markdown until you
+press Return. Existing notes open rendered in **Live**. Clicking a task box
+toggles its Markdown marker. Put the caret inside formatted text to reveal
+inline syntax. **Source** shows the complete Markdown. Copying preserves the
+source.
 
 Select text and use the toolbar to apply a color. The five choices are blue,
 green, orange, red and purple. For example, a green selection is stored as
 `<span style="color: green">text</span>`. Other HTML stays visible as text.
 The app never runs scripts or fetches remote content.
 
-Click a local link to open the target in a tab. A note already open gets focus.
+### Code and pictures
+
+Type three backticks on an empty line in **Live**. Rusty Notes adds the
+closing fence and places the caret inside the block. Choose a language in
+the header. Press Down Arrow from the last code line to move past the fence.
+Pasted text and **Source** keep literal backticks. To wrap a selection, click
+**Code block**. Lines wrap to the editor width. **Copy** copies just the code.
+Unknown languages render as plain code.
+
+Use **Insert image**, drop a PNG or JPEG into an open note, or paste an image
+with ⌘V. Rusty Notes stores a copy in an `Attachments` folder next to the note.
+Identical imports share a file. Removing a reference leaves the file in place.
+Existing images inside the vault also work with `![Photo](photos/trip.jpg)`
+or `![[photos/trip.jpg]]`. The app never downloads remote images.
+
+Previews are limited to the first 16 image references per note, 32 MiB and
+32 megapixels per image. Missing or unsupported images keep their Markdown.
+Refresh with ⌘R after changing an image outside the app.
+
+### Links
+
+Paste an HTTP or HTTPS address, use `<https://example.org>` or write
+`[Example](https://example.org)`. Click the rendered link to open your
+default browser. Recognized bare domains such as `www.example.org` use
+HTTPS. File URLs and other application schemes stay inactive.
+
+Click a local link to select its target in the sidebar.
 
 | Markdown | Result |
 | --- | --- |
@@ -41,36 +81,37 @@ Click a local link to open the target in a tab. A note already open gets focus.
 | `[Plan](../Projects/Plan.md)` | Resolve a path from the current note's folder |
 | `[Ideas](Next%20steps.md)` | Open a file with a space in its name |
 
-Include a folder when filenames are ambiguous. Links cannot leave the vault.
+Include a folder when filenames are ambiguous. Note links stay inside the vault.
 Fragments such as `#section` open the file without scrolling to that heading.
 
 ## Shortcuts
 
-Use Command on macOS or Control on Windows and Linux.
+Hold Command with each key.
 
 | Key | Action |
 | --- | --- |
 | O | Open a vault |
+| Shift + O | Open a Markdown file alongside the vault |
 | N | Create a note |
 | P | Find a note by path |
-| R | Refresh the file list |
+| R | Refresh the file list and images |
 | B / I / K | Apply bold, italic or a wiki link |
 | E | Switch between live and source view |
 | S | Save pending edits |
-| W | Close the active tab |
+| W | Close the active note |
 
-The editor saves after 650 ms without typing and flushes pending changes when
-you close a tab, switch vaults or quit. If the file changed on disk, the editor
+The formatting toolbar shows the word count and save status. Click the save
+icon to save immediately. The editor saves after 650 ms without typing and
+flushes pending changes when you close a note, switch vaults or quit. If the file changed on disk, the editor
 keeps your draft open. **Save a copy** writes it under a new name. **Reload
-from disk** asks before discarding edits. Refresh rescans names only. To see
-an external edit in a clean tab, close it and reopen the note.
+from disk** asks before discarding edits. Refresh rescans names and image previews. To see
+an external edit in a saved note, close and reopen it.
 
 ## Build and run
 
-Install [stable Rust](https://rustup.rs/) with your platform's native build
-tools. The first build downloads the dependencies in `Cargo.lock`. For Linux
-use a desktop with an XDG file portal. The Ubuntu package list is in
-[the desktop workflow](.github/workflows/ci.yml).
+The MVP targets macOS. Install [stable Rust](https://rustup.rs/) and the
+Xcode Command Line Tools. The first build downloads the dependencies in
+`Cargo.lock`. The existing CI checks on other platforms are for portability.
 
 Choose one launch command from the project directory.
 

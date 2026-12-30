@@ -1,9 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod code;
 mod editor;
+mod images;
+#[cfg(target_os = "macos")]
+mod macos;
 mod markdown;
 mod session;
+mod theme;
 mod ui;
 mod vault;
 mod workspace;
@@ -29,6 +34,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::configure(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(session::appearance());
             Ok(Box::new(app::App::new(session::start(path))))
         }),
     )

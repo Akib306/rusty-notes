@@ -2,21 +2,32 @@
 
 Switch to **Source** to see how these examples are written.
 
-## Basic formatting
-Use **bold**, _italics_, ~~strikethrough~~ or `inline code`. Select text and choose a color to add <span style="color: blue">blue</span>, <span style="color: green">green</span>, <span style="color: orange">orange</span>, <span style="color: red">red</span> or <span style="color: purple">purple</span>.
+## Format a line
+Start a heading with `#` and a space. Try **bold**, _italics_, ~~strikethrough~~ or `inline code`. Press Return to render the line.
 
-> Notes are ordinary files. You can open them with any text editor.
+> Your notes stay editable in any Markdown editor.
 
-## Link two notes
-Type `[[Welcome]]` to link by name. Give it another label with `[[Welcome|Go back]]`, or use a relative Markdown link like [this one](Welcome.md).
+## Follow a link
+Use `[[Welcome]]` to link by name. Give it a label with [[Welcome|Back to Welcome]], or follow [a relative path](Welcome.md). Paste a web address and press Return to make it clickable. Web links open in your default browser.
+
+## Add code
+Type three backticks on a blank line in **Live**. The closing fence appears automatically. Pick a language in the block header and start typing. Press Down Arrow on the last line to leave the block.
+
+```rust
+fn main() {
+    println!("Hello from Rusty Notes!");
+}
+```
+
+## Add a picture
+Paste an image, drag it into the note, or choose **Insert image**. Rusty Notes keeps a copy beside the note in the Attachments folder. You can also reference a file in the vault with `![Sunset](Photos/sunset.jpg)`.
 
 ## Shortcuts
-Use Command on macOS and Control on Windows or Linux.
-
-- **N** for a new note and **O** to open a vault
-- **P** to find a note and **W** to close a tab
-- **B** for bold, **I** for italics and **K** for a note link
-- **E** to toggle source and **S** to save now
-- **R** to refresh the file list
+- **⌘N** for a new note and **⌘O** to open a vault
+- **⇧⌘O** to open another Markdown file alongside the vault
+- **⌘P** to find a note and **⌘W** to close it
+- **⌘B** for bold, **⌘I** for italics and **⌘K** for a link
+- **⌘E** to toggle source and **⌘S** to save now
+- **⌘R** to refresh the file list and image previews
 
 [[Welcome|Back to the first note]]

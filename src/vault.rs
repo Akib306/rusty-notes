@@ -124,9 +124,17 @@ impl Vault {
     // Recheck path components on every read and write, even for indexed paths.
     // A folder could have been replaced by a symlink since the last refresh.
     fn checked_path(&self, path: &Path, create: bool) -> io::Result<PathBuf> {
-        if !is_markdown(path) || !path.components().all(|c|
-            matches!(c, Component::Normal(name) if !name.as_encoded_bytes().starts_with(b"."))) {
+        if !is_markdown(path) {
             return Err(invalid("Choose a Markdown file inside this vault."));
+        }
+        self.checked_file(path, create)
+    }
+
+    fn checked_file(&self, path: &Path, create: bool) -> io::Result<PathBuf> {
+        if !path.components().all(
+            |c| matches!(c, Component::Normal(name) if !name.as_encoded_bytes().starts_with(b".")),
+        ) {
+            return Err(invalid("Choose a file inside this vault."));
         }
         check_entry(&self.root, true)?;
         let mut absolute = self.root.clone();
@@ -150,6 +158,15 @@ impl Vault {
     pub fn read(&self, path: &Path) -> io::Result<Note> {
         let absolute = self.checked_path(path, false)?;
         Ok(Note::from_disk(path, fs::read_to_string(absolute)?))
+    }
+
+    pub fn location(&self, note: Option<&Path>) -> io::Result<PathBuf> {
+        if let Some(path) = note {
+            self.checked_path(path, false)
+        } else {
+            check_entry(&self.root, true)?;
+            Ok(self.root.clone())
+        }
     }
 
     pub fn create(&mut self, name: &str, content: Option<&str>) -> io::Result<Note> {
@@ -211,7 +228,7 @@ impl Vault {
         Ok(())
     }
 
-    pub fn resolve(&self, source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
+    fn relative_target(source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
         let target = target.split('#').next().unwrap_or_default().trim();
         let decoded = percent_decode_str(target)
             .decode_utf8()
@@ -236,6 +253,67 @@ impl Vault {
             }
         }
 
+        Ok(relative)
+    }
+
+    // Resolve an explicit file without indexing an entire external folder.
+    pub fn linked_file(&self, source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
+        let relative = Self::relative_target(source, target, wiki)?;
+        if is_markdown(&relative) {
+            return self.checked_path(&relative, false);
+        }
+        match self.checked_path(&relative.with_added_extension("md"), false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.checked_path(&relative.with_added_extension("markdown"), false)
+            }
+            result => result,
+        }
+    }
+
+    pub fn image_file(&self, source: &Path, target: &str, wiki: bool) -> io::Result<File> {
+        let path = Self::relative_target(source, target, wiki)?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg") {
+            return Err(invalid("Choose a PNG or JPEG image."));
+        }
+        let absolute = match self.checked_file(&path, false) {
+            Err(e) if wiki && e.kind() == io::ErrorKind::NotFound => {
+                self.checked_file(Path::new(target), false)?
+            }
+            other => other?,
+        };
+        File::open(absolute)
+    }
+
+    pub fn attach(&self, note: &Path, bytes: &[u8], extension: &str) -> io::Result<String> {
+        self.checked_path(note, false)?;
+        let digest = blake3::hash(bytes).to_hex();
+        let link = format!("Attachments/{}.{}", &digest[..20], extension);
+        let path = note.parent().unwrap_or(Path::new("")).join(&link);
+        let absolute = self.checked_file(&path, true)?;
+        let mut temp = NamedTempFile::new_in(absolute.parent().unwrap())?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        if let Err(e) = temp.persist_noclobber(&absolute) {
+            if e.error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e.error);
+            }
+            let mut existing = File::open(self.checked_file(&path, false)?)?;
+            let mut hash = blake3::Hasher::new();
+            io::copy(&mut existing, &mut hash)?;
+            if hash.finalize().to_hex() != digest {
+                return Err(invalid("An attachment with this name already exists."));
+            }
+        }
+        Ok(link)
+    }
+
+    pub fn resolve(&self, source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
+        let target = target.split('#').next().unwrap_or_default().trim();
+        let relative = Self::relative_target(source, target, wiki)?;
         let lookup = |candidate: &Path| {
             if is_markdown(candidate) {
                 self.files

@@ -4,19 +4,38 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use eframe::egui::ThemePreference;
+
 use crate::{
     vault::{Vault, is_markdown},
     workspace::Workspace,
 };
 
-fn config_file() -> io::Result<PathBuf> {
+fn config_file(name: &str) -> io::Result<PathBuf> {
     dirs::config_dir()
-        .map(|dir| dir.join("rusty-notes/last-vault"))
+        .map(|dir| dir.join("rusty-notes").join(name))
         .ok_or_else(|| io::Error::other("Could not locate the configuration directory."))
 }
 
+pub fn appearance() -> ThemePreference {
+    match config_file("appearance")
+        .and_then(fs::read_to_string)
+        .as_deref()
+    {
+        Ok("dark") => ThemePreference::Dark,
+        Ok("light") => ThemePreference::Light,
+        _ => ThemePreference::System,
+    }
+}
+
+pub fn remember_appearance(theme: ThemePreference) -> io::Result<()> {
+    let path = config_file("appearance")?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, theme.name())
+}
+
 pub fn remember(root: &Path) -> io::Result<()> {
-    let path = config_file()?;
+    let path = config_file("last-vault")?;
     fs::create_dir_all(path.parent().unwrap())?;
     let Some(name) = root.to_str() else {
         return Err(io::Error::other(
@@ -30,7 +49,7 @@ pub fn start(path: Option<PathBuf>) -> io::Result<Workspace> {
     if let Some(path) = path {
         return open(&path);
     }
-    if let Ok(last) = fs::read_to_string(config_file()?)
+    if let Ok(last) = fs::read_to_string(config_file("last-vault")?)
         && Path::new(&last).is_dir()
     {
         return open(Path::new(&last));

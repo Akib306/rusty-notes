@@ -1,16 +1,22 @@
 use std::{
+    borrow::Cow,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use crate::vault::{Note, Vault};
+use crate::vault::{Note, Vault, is_markdown};
 
 pub const AUTOSAVE: Duration = Duration::from_millis(650);
 
 pub struct Tab {
     pub note: Note,
+    // A separately opened file uses its own parent for saves, links and images.
+    // It does not add its siblings to the selected vault.
+    pub external: Option<Vault>,
     pub source: bool,
+    /// Byte offset of the line being typed. Independent of focus and autosave.
+    pub draft_line: Option<usize>,
     pub save_error: Option<String>,
     pub words: usize,
     edited: Option<Instant>,
@@ -21,10 +27,25 @@ impl Tab {
         Self {
             words: note.text.split_whitespace().count(),
             note,
+            external: None,
             source: false,
+            draft_line: None,
             save_error: None,
             edited: None,
         }
+    }
+
+    /// Relative paths identify vault notes. Outside files use their full path
+    /// so identically named notes never share cursors, scroll state or undo.
+    pub fn key(&self) -> Cow<'_, Path> {
+        match &self.external {
+            Some(folder) => Cow::Owned(folder.root.join(&self.note.path)),
+            None => Cow::Borrowed(&self.note.path),
+        }
+    }
+
+    pub fn folder<'a>(&'a self, vault: &'a Vault) -> &'a Vault {
+        self.external.as_ref().unwrap_or(vault)
     }
 
     pub fn changed(&mut self) {
@@ -38,7 +59,7 @@ impl Tab {
 
     fn save(&mut self, vault: &Vault) -> io::Result<()> {
         if self.dirty() {
-            if let Err(error) = vault.save(&mut self.note) {
+            if let Err(error) = self.external.as_ref().unwrap_or(vault).save(&mut self.note) {
                 self.save_error = Some(error.to_string());
                 return Err(error);
             }
@@ -69,7 +90,7 @@ impl Workspace {
     }
 
     pub fn open(&mut self, path: &Path) -> io::Result<()> {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.note.path == path) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.key() == path) {
             self.active = index;
         } else {
             self.tabs.push(Tab::new(self.vault.read(path)?));
@@ -78,9 +99,57 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn open_file(&mut self, path: &Path) -> io::Result<()> {
+        if !is_markdown(path) || path.is_symlink() || !path.is_file() {
+            return Err(io::Error::other("Choose a regular Markdown file."));
+        }
+        let file = path.canonicalize()?;
+        if let Ok(relative) = file.strip_prefix(&self.vault.root) {
+            self.open(relative)?;
+            if let Err(index) = self
+                .vault
+                .files
+                .binary_search_by(|p| p.as_path().cmp(relative))
+            {
+                self.vault.files.insert(index, relative.to_owned());
+            }
+        } else if let Some(index) = self.tabs.iter().position(|tab| tab.key() == file) {
+            self.active = index;
+        } else {
+            let folder = Vault {
+                root: file.parent().unwrap().to_owned(),
+                files: Vec::new(),
+            };
+            let mut tab = Tab::new(folder.read(Path::new(file.file_name().unwrap()))?);
+            tab.external = Some(folder);
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+        }
+        Ok(())
+    }
+
+    pub fn location(&self, path: Option<&Path>) -> io::Result<PathBuf> {
+        if let Some(path) = path
+            && path.is_absolute()
+        {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|tab| tab.key() == path)
+                .ok_or_else(|| io::Error::other("This file is no longer open."))?;
+            return tab.folder(&self.vault).location(Some(&tab.note.path));
+        }
+        self.vault.location(path)
+    }
+
     pub fn follow(&mut self, target: &str, wiki: bool) -> io::Result<()> {
         if let Some(tab) = self.current() {
-            self.open(&self.vault.resolve(&tab.note.path, target, wiki)?)?;
+            if let Some(folder) = &tab.external {
+                let file = folder.linked_file(&tab.note.path, target, wiki)?;
+                self.open_file(&file)?;
+            } else {
+                self.open(&self.vault.resolve(&tab.note.path, target, wiki)?)?;
+            }
         }
         Ok(())
     }
@@ -99,7 +168,11 @@ impl Workspace {
 
     pub fn reload(&mut self) -> io::Result<()> {
         let tab = &mut self.tabs[self.active];
-        *tab = Tab::new(self.vault.read(&tab.note.path)?);
+        let note = tab.folder(&self.vault).read(&tab.note.path)?;
+        *tab = Tab {
+            external: tab.external.take(),
+            ..Tab::new(note)
+        };
         Ok(())
     }
 
@@ -150,6 +223,52 @@ impl Workspace {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn separate_files_keep_their_own_paths_saves_links_and_reloads() {
+        let vault = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(vault.path()).unwrap());
+        ws.create("Same", false).unwrap();
+        let other = outside.path().join("Same.md");
+        let next = outside.path().join("Next.md");
+        fs::write(&other, "[[Next]]").unwrap();
+        fs::write(&next, "sibling").unwrap();
+        ws.open_file(&other).unwrap();
+        ws.open_file(&other).unwrap();
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.vault.files, [Path::new("Same.md")]);
+        let key = ws.current().unwrap().key().into_owned();
+        assert_eq!(key, other.canonicalize().unwrap());
+        assert_eq!(ws.location(Some(&key)).unwrap(), key);
+        assert_ne!(ws.tabs[0].key(), ws.tabs[1].key());
+        ws.tabs[1].note.text.push_str(" changed");
+        ws.tabs[1].changed();
+        ws.follow("Next", true).unwrap();
+        assert_eq!(ws.current().unwrap().note.text, "sibling");
+        assert!(ws.follow("../Same", true).is_err());
+        ws.save_all().unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "[[Next]] changed");
+        assert_eq!(
+            fs::read_to_string(vault.path().join("Same.md")).unwrap(),
+            "# Same\n\n"
+        );
+        fs::write(&next, "new").unwrap();
+        ws.reload().unwrap();
+        assert_eq!(ws.current().unwrap().note.text, "new");
+        assert_eq!(ws.current().unwrap().key(), next.canonicalize().unwrap());
+        ws.open_file(&vault.path().join("Same.md")).unwrap();
+        assert_eq!(ws.active, 0);
+        fs::write(vault.path().join("Added.md"), "new file").unwrap();
+        ws.open_file(&vault.path().join("Added.md")).unwrap();
+        assert_eq!(
+            ws.vault.files,
+            [Path::new("Added.md"), Path::new("Same.md")]
+        );
+        assert!(ws.current().unwrap().external.is_none());
+        ws.close(1).unwrap();
+        assert!(ws.location(Some(&key)).is_err());
+    }
 
     #[test]
     fn following_links_reuses_tabs_without_losing_edits() {
