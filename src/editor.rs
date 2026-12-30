@@ -1,4 +1,7 @@
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use eframe::egui::{
     self, Context, FontId, Id, TextBuffer, TextEdit, Ui,
@@ -243,10 +246,43 @@ pub struct Editor {
     active: Option<Id>,
     previews: Previews,
     fingerprint: Option<(blake3::Hash, Option<usize>, bool)>,
+    layout: Option<LiveLayout>,
     pub focus: bool,
 }
 
+struct LiveLayout {
+    caret: Option<usize>,
+    width: f32,
+    job: Weak<LayoutJob>,
+}
+
 impl Editor {
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.focus = false;
+        self.clear_document();
+    }
+
+    fn clear_document(&mut self) {
+        self.previews.clear();
+        self.fingerprint = None;
+        self.document = Markdown::default();
+        self.layout = None;
+    }
+
+    fn parse(&mut self, text: &str, draft: Option<usize>, dark: bool) {
+        let fingerprint = (blake3::hash(text.as_bytes()), draft, dark);
+        if self.fingerprint != Some(fingerprint) {
+            self.document = Markdown::parse(text, draft, dark);
+            self.fingerprint = Some(fingerprint);
+            self.layout = None;
+        }
+    }
+
+    pub fn reap_discarded_previews(&mut self) {
+        self.previews.reap_discarded();
+    }
+
     pub fn focused(&self, ctx: &Context) -> bool {
         self.active
             .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
@@ -256,8 +292,7 @@ impl Editor {
         let id = editor_id(tab.id);
         if self.active != Some(id) {
             self.active = Some(id);
-            self.previews = Previews::default();
-            self.fingerprint = None;
+            self.clear_document();
         }
         // A dismissed modal still owns focus for one egui pass.
         if self.focus {
@@ -280,6 +315,9 @@ impl Editor {
         let source = tab.source;
         let draft = tab.draft_line;
         let background = ui.painter().add(egui::Shape::Noop);
+        if !source && caret.is_some() && self.fingerprint.is_none() && !tab.note.text.is_empty() {
+            self.parse(&tab.note.text, draft, ui.visuals().dark_mode);
+        }
         let indent = source
             || caret.is_some_and(|pos| {
                 let pos = byte_at(&tab.note.text, pos);
@@ -290,26 +328,46 @@ impl Editor {
             });
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, width: f32| {
             let text = buf.as_str();
-            let job = if source || text.is_empty() {
-                LayoutJob::simple(
+            if source || text.is_empty() {
+                if text.is_empty() {
+                    self.clear_document();
+                }
+                self.layout = None;
+                let job = LayoutJob::simple(
                     text.to_owned(),
                     FontId::monospace(16.0),
                     colors(ui).ink,
                     width,
-                )
+                );
+                return ui.fonts_mut(|fonts| fonts.layout_job(job));
+            }
+            self.parse(text, draft, ui.visuals().dark_mode);
+            if self
+                .previews
+                .update(ui.ctx(), vault, &tab.note.path, &mut self.document.pictures)
+            {
+                self.layout = None;
+            }
+            let cached = self
+                .layout
+                .as_ref()
+                .filter(|layout| layout.caret == caret && layout.width == width)
+                .and_then(|layout| layout.job.upgrade());
+            let job = if let Some(job) = cached {
+                (*job).clone()
             } else {
-                let hash = blake3::hash(text.as_bytes());
-                let dark = ui.visuals().dark_mode;
-                if self.fingerprint != Some((hash, draft, dark)) {
-                    self.document = Markdown::parse(text, draft, dark);
-                    self.fingerprint = Some((hash, draft, dark));
-                }
-                self.previews
-                    .update(ui.ctx(), vault, &tab.note.path, &mut self.document.pictures);
                 let byte = caret.map(|index| byte_at(text, index));
                 self.document.layout(text, byte, width, colors(ui))
             };
-            ui.fonts_mut(|fonts| fonts.layout_job(job))
+            // Keep only a weak reference to the styled job. egui still owns the
+            // galleys and can rebuild them after changes to the font atlas or DPI.
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            self.layout = Some(LiveLayout {
+                caret,
+                width,
+                job: Arc::downgrade(&galley.job),
+            });
+            galley
         };
         let typed_tick = !source
             && ui.input(|i| {
@@ -329,6 +387,10 @@ impl Editor {
             .show(ui);
         fit_caret(ui, &output, background, source);
         if output.response.changed() {
+            if source {
+                self.fingerprint = None;
+                self.document = Markdown::default();
+            }
             if typed_tick
                 && let Some(range) = output.cursor_range.filter(|r| r.is_empty())
                 && let Some(next) = pair_fence(&mut tab.note.text, range.primary)
@@ -600,16 +662,29 @@ mod interaction {
         vault: &Vault,
         events: Vec<Event>,
     ) -> (egui::epaint::TextShape, Option<Link>) {
-        let mut link = None;
-        let mut output = ctx.run_ui(
+        render_input(
+            ctx,
+            editor,
+            tab,
+            vault,
             RawInput {
                 events,
                 ..Default::default()
             },
-            |ui| {
-                link = editor.show(ui, tab, vault);
-            },
-        );
+        )
+    }
+
+    fn render_input(
+        ctx: &Context,
+        editor: &mut Editor,
+        tab: &mut Tab,
+        vault: &Vault,
+        input: RawInput,
+    ) -> (egui::epaint::TextShape, Option<Link>) {
+        let mut link = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            link = editor.show(ui, tab, vault);
+        });
         output.textures_delta.clear();
         let shape = output
             .shapes
@@ -628,6 +703,7 @@ mod interaction {
         let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
         ws.create("Test", false).unwrap();
         let tab = &mut ws.tabs[0];
+        tab.note.text = "# Test\n\n".into();
         let ctx = Context::default();
         let mut editor = Editor {
             focus: true,
@@ -672,6 +748,178 @@ mod interaction {
     }
 
     #[test]
+    fn live_layout_tracks_caret_text_and_display_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Test", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        tab.note.text = "**word**".into();
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        let input = |scale| {
+            let mut input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 490.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            input
+        };
+        let (hidden, _) = render_input(&ctx, &mut editor, tab, &ws.vault, input(1.0));
+        assert_eq!(hidden.galley.text().replace('\u{2060}', ""), "word");
+
+        let mut state = state(&ctx, tab);
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(4))));
+        state.store(&ctx, editor_id(tab.id));
+        let (revealed, _) = render_input(&ctx, &mut editor, tab, &ws.vault, input(1.0));
+        assert_eq!(revealed.galley.text(), "**word**");
+
+        tab.note.text = "**edit**".into();
+        let (edited, _) = render_input(&ctx, &mut editor, tab, &ws.vault, input(1.0));
+        assert_eq!(edited.galley.text(), "**edit**");
+        let (scaled, _) = render_input(&ctx, &mut editor, tab, &ws.vault, input(2.0));
+        assert_eq!(
+            scaled.galley.job.wrap.max_width,
+            edited.galley.job.wrap.max_width
+        );
+        assert_eq!(scaled.galley.pixels_per_point, 2.0);
+        assert_eq!(scaled.galley.text(), "**edit**");
+    }
+
+    #[test]
+    fn previews_stay_warm_in_source_and_clear_on_tab_switch() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Picture", false).unwrap();
+        ws.create("Blank", false).unwrap();
+        image::RgbaImage::new(4, 3)
+            .save(dir.path().join("picture.png"))
+            .unwrap();
+        ws.tabs[0].note.text = "![Picture](picture.png)".into();
+        let ctx = Context::default();
+        let mut editor = Editor::default();
+        let timeout = Instant::now() + Duration::from_secs(3);
+        let texture = loop {
+            render(&ctx, &mut editor, &mut ws.tabs[0], &ws.vault, vec![]);
+            if let Some(texture) = &editor.document.pictures[0].texture {
+                break texture.id();
+            }
+            assert!(Instant::now() < timeout, "image preview took too long");
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        for source in [true, false] {
+            ws.tabs[0].source = source;
+            render(&ctx, &mut editor, &mut ws.tabs[0], &ws.vault, vec![]);
+            assert_eq!(
+                editor.document.pictures[0].texture.as_ref().unwrap().id(),
+                texture
+            );
+        }
+        render(&ctx, &mut editor, &mut ws.tabs[1], &ws.vault, vec![]);
+        assert!(editor.document.pictures.is_empty());
+        assert!(editor.layout.is_none());
+    }
+
+    #[test]
+    fn tab_indents_on_the_first_live_frame_after_a_source_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Test", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        tab.note.text = "```\ncode\n```\n".into();
+        tab.source = true;
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        let mut state = state(&ctx, tab);
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(8))));
+        state.store(&ctx, editor_id(tab.id));
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Text("!".into())],
+        );
+
+        tab.source = false;
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(tab.note.text, "```\ncode!\t\n```\n");
+    }
+
+    #[test]
+    #[ignore = "editor benchmark"]
+    fn editor_timings() {
+        use std::{hint::black_box, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+        ws.create("Benchmark", false).unwrap();
+        let tab = &mut ws.tabs[0];
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        tab.note.text =
+            "## Notes\n\nA **bold** idea with _emphasis_, `code`, and a [[Plan|link]].\n\n"
+                .repeat(1200);
+        for source in [false, true] {
+            tab.source = source;
+            for _ in 0..10 {
+                black_box(render(&ctx, &mut editor, tab, &ws.vault, vec![]));
+            }
+            let mut times = [0; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..30 {
+                    black_box(render(&ctx, &mut editor, tab, &ws.vault, vec![]));
+                }
+                *time = start.elapsed().as_nanos() / 30;
+            }
+            times.sort_unstable();
+            eprintln!(
+                "source={source}, {} bytes, ns/frame {times:?}",
+                tab.note.text.len()
+            );
+        }
+    }
+
+    #[test]
     fn third_backtick_places_cursor_inside_a_complete_block() {
         let dir = tempfile::tempdir().unwrap();
         let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
@@ -692,7 +940,7 @@ mod interaction {
                 vec![Event::Text("`".into())],
             );
         }
-        assert_eq!(tab.note.text, "# 🌲\n\n```\n\n```\n");
+        assert_eq!(tab.note.text, "```\n\n```\n");
         assert_eq!(editor.document.blocks.len(), 1);
         assert!(tab.draft_line.is_none());
         render(
@@ -702,7 +950,7 @@ mod interaction {
             &ws.vault,
             vec![Event::Text("**literal**".into())],
         );
-        assert_eq!(tab.note.text, "# 🌲\n\n```\n**literal**\n```\n");
+        assert_eq!(tab.note.text, "```\n**literal**\n```\n");
         render(
             &ctx,
             &mut editor,
@@ -766,7 +1014,7 @@ mod interaction {
             };
             render(&ctx, &mut editor, tab, &ws.vault, vec![]);
             render(&ctx, &mut editor, tab, &ws.vault, vec![input]);
-            assert!(tab.note.text.ends_with("\n\n```"));
+            assert_eq!(tab.note.text, "```");
         }
     }
 
@@ -852,7 +1100,7 @@ mod interaction {
             if line == "**after**" {
                 assert_eq!(
                     live.galley.text().replace('\u{2060}', ""),
-                    "Test\n\n\n// **literal** 🌲 [[Note]]\n\nafter\n"
+                    "\n// **literal** 🌲 [[Note]]\n\nafter\n"
                 );
             }
         }

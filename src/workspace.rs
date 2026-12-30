@@ -275,7 +275,7 @@ mod tests {
         let last = Path::new("Ideas/最後.markdown");
         let tab = &mut ws.tabs[0];
         let id = tab.id;
-        tab.note.text.push_str("draft");
+        tab.note.text.push_str("# First\n\ndraft");
         tab.changed();
         ws.rename(first, "最後").unwrap();
         assert_eq!(ws.active, 1);
@@ -327,10 +327,7 @@ mod tests {
             assert!(ws.rename(old, name).is_err(), "{name}");
         }
         assert_eq!(fs::read_to_string(other).unwrap(), "existing");
-        assert_eq!(
-            fs::read_to_string(root.path().join(old)).unwrap(),
-            "# Note\n\n"
-        );
+        assert_eq!(fs::read_to_string(root.path().join(old)).unwrap(), "");
         fs::write(root.path().join(old), "outside change").unwrap();
         assert!(ws.rename(old, "Renamed").is_err());
         assert_eq!(ws.vault.files, [old]);
@@ -368,7 +365,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&other).unwrap(), "[[Next]] changed");
         assert_eq!(
             fs::read_to_string(vault.path().join("Same.md")).unwrap(),
-            "# Same\n\n"
+            ""
         );
         fs::write(&next, "new").unwrap();
         ws.reload().unwrap();

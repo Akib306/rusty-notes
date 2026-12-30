@@ -85,7 +85,12 @@ impl App {
                         }
                     }
                     let remembered = session::remember(&next.vault.root);
-                    *self = Self::new(Ok(next));
+                    let mut editor = std::mem::take(&mut self.editor);
+                    editor.reset();
+                    *self = Self {
+                        editor,
+                        ..Self::new(Ok(next))
+                    };
                     remembered?;
                 }
             }
@@ -118,7 +123,7 @@ impl App {
                     }
                     Action::Refresh => {
                         ws.vault.refresh()?;
-                        self.editor = Editor::default();
+                        self.editor.reset();
                         self.sidebar.rebuild(ws);
                     }
                     Action::Open(path) => {
@@ -173,7 +178,7 @@ impl App {
                             self.show_sidebar = true;
                         }
                         if closing_active {
-                            self.editor = Editor::default();
+                            self.editor.reset();
                         }
                         editor::forget(ctx, tab_id);
                     }
@@ -240,6 +245,7 @@ impl App {
             Prompt::New | Prompt::SaveCopy => {
                 ws.create(name, kind == Prompt::SaveCopy)?;
                 self.sidebar.invalidate();
+                self.sidebar.reveal(ws);
             }
             Prompt::Reload => ws.reload()?,
         }
@@ -248,7 +254,7 @@ impl App {
         {
             editor::forget(ctx, tab_id);
         }
-        self.editor = Editor::default();
+        self.editor.reset();
         self.editor.focus = kind != Prompt::Reload;
         Ok(())
     }
@@ -378,6 +384,7 @@ impl eframe::App for App {
     // eframe calls logic even when minimized. Autosave must keep working
     // without drawing the editor, and status labels see the result immediately.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.editor.reap_discarded_previews();
         if let Some(ws) = &mut self.workspace {
             if let Some(delay) = ws.autosave(Instant::now()) {
                 ctx.request_repaint_after(delay);
@@ -809,7 +816,7 @@ mod tests {
             .note
             .text
             .clone();
-        assert!(text.starts_with("# Note\n\n![Image](Attachments/"));
+        assert!(text.starts_with("![Image](Attachments/"));
         assert_eq!(
             fs::read_dir(dir.path().join("Attachments"))
                 .unwrap()
@@ -828,27 +835,43 @@ mod tests {
     #[test]
     fn create_type_toggle_source_and_close_through_the_window() {
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Projects")).unwrap();
+        fs::write(dir.path().join("Projects/Archive.md"), "").unwrap();
         let ctx = Context::default();
         ui::configure(&ctx);
         let mut app = App::new(session::open(dir.path()));
         frame(&mut app, &ctx, vec![]);
+        let initial = frame(&mut app, &ctx, vec![]);
+        click(
+            &mut app,
+            &ctx,
+            label_position(&initial, "Projects"),
+            egui::PointerButton::Primary,
+        );
         frame(&mut app, &ctx, vec![press(Key::N, Modifiers::COMMAND)]);
         frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![Event::Text("Ideas".into())]);
+        frame(&mut app, &ctx, vec![Event::Text("Projects/Ideas".into())]);
         frame(&mut app, &ctx, vec![press(Key::Enter, Modifiers::NONE)]);
         assert!(app.dialog.is_none());
-        frame(&mut app, &ctx, vec![]);
+        let file = dir.path().join("Projects/Ideas.md");
+        assert_eq!(fs::read(&file).unwrap(), b"");
+        let blank = frame(&mut app, &ctx, vec![]);
+        let name = label_position(&blank, "Ideas");
+        let placeholder = label_position(&blank, "Start writing…");
+        assert!(name.x < placeholder.x);
         frame(&mut app, &ctx, vec![Event::Text("**quick**".into())]);
         frame(&mut app, &ctx, vec![press(Key::E, Modifiers::COMMAND)]);
         let tab = app.workspace.as_ref().unwrap().current().unwrap();
         assert!(tab.source);
         assert!(tab.dirty());
         frame(&mut app, &ctx, vec![press(Key::W, Modifiers::COMMAND)]);
-        assert!(app.workspace.as_ref().unwrap().tabs.is_empty());
+        let ws = app.workspace.as_ref().unwrap();
+        assert_eq!(ws.tabs.len(), 1);
         assert_eq!(
-            fs::read_to_string(dir.path().join("Ideas.md")).unwrap(),
-            "# Ideas\n\n**quick**"
+            ws.current().unwrap().note.path,
+            std::path::Path::new("Projects/Archive.md")
         );
+        assert_eq!(fs::read_to_string(file).unwrap(), "**quick**");
     }
 
     #[test]

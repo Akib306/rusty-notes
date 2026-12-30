@@ -124,20 +124,56 @@ fn thumbnail(file: File) -> io::Result<ColorImage> {
 #[derive(Default)]
 pub struct Previews {
     loaded: HashMap<Target, Option<TextureHandle>>,
-    pending: Option<(Target, Receiver<Option<ColorImage>>)>,
+    pending: Option<Decode>,
+}
+
+struct Decode {
+    // Cleared when the editor leaves this document. The decoder still owns
+    // the slot until it finishes, so tab switches cannot pile up decodes.
+    target: Option<Target>,
+    result: Receiver<Option<ColorImage>>,
 }
 
 impl Previews {
-    pub fn update(&mut self, ctx: &Context, vault: &Vault, note: &Path, pictures: &mut [Picture]) {
-        if let Some((target, rx)) = &self.pending {
-            match rx.try_recv() {
+    pub fn clear(&mut self) {
+        self.loaded.clear();
+        if let Some(pending) = &mut self.pending {
+            pending.target = None;
+        }
+        self.reap_discarded();
+    }
+
+    pub fn reap_discarded(&mut self) {
+        if let Some(pending) = &self.pending
+            && pending.target.is_none()
+            && !matches!(pending.result.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            self.pending = None;
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        ctx: &Context,
+        vault: &Vault,
+        note: &Path,
+        pictures: &mut [Picture],
+    ) -> bool {
+        if let Some(pending) = &self.pending {
+            match pending.result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
                 result => {
-                    let texture = result.ok().flatten().map(|image| {
-                        ctx.load_texture(&target.path, image, egui::TextureOptions::LINEAR)
-                    });
-                    self.loaded.insert(target.clone(), texture);
-                    self.pending = None;
+                    if let Some(target) = self.pending.take().and_then(|decode| decode.target)
+                        && pictures
+                            .iter()
+                            .take(MAX_PREVIEWS)
+                            .any(|p| p.target == target)
+                    {
+                        let texture = result.ok().flatten().map(|image| {
+                            ctx.load_texture(&target.path, image, egui::TextureOptions::LINEAR)
+                        });
+                        self.loaded.insert(target, texture);
+                    }
                 }
             }
         }
@@ -147,12 +183,14 @@ impl Previews {
                 .take(MAX_PREVIEWS)
                 .any(|p| p.target == *target)
         });
+        let mut changed = false;
         for picture in pictures.iter_mut().take(MAX_PREVIEWS) {
             if picture.texture.is_some() {
                 continue;
             }
             let target = &picture.target;
             if let Some(texture) = self.loaded.get(target) {
+                changed |= texture.is_some();
                 picture.texture.clone_from(texture);
             } else if self.pending.is_none() {
                 let Ok(file) = vault.image_file(note, &target.path, target.wiki) else {
@@ -160,7 +198,10 @@ impl Previews {
                     continue;
                 };
                 let (tx, rx) = mpsc::sync_channel(1);
-                self.pending = Some((target.clone(), rx));
+                self.pending = Some(Decode {
+                    target: Some(target.clone()),
+                    result: rx,
+                });
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let _ = tx.send(thumbnail(file).ok());
@@ -168,6 +209,7 @@ impl Previews {
                 });
             }
         }
+        changed
     }
 }
 
@@ -175,6 +217,52 @@ impl Previews {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn tab_switch_discards_stale_image_and_waits_for_its_decoder() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = Vault::open(root.path()).unwrap();
+        let ctx = Context::default();
+        let mut pictures = [Picture {
+            range: 0..10,
+            target: Target {
+                path: "picture.png".into(),
+                wiki: false,
+            },
+            texture: None,
+        }];
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut previews = Previews {
+            pending: Some(Decode {
+                target: Some(pictures[0].target.clone()),
+                result: rx,
+            }),
+            ..Default::default()
+        };
+        previews.clear();
+        let note = Path::new("Other.md");
+        assert!(!previews.update(&ctx, &vault, note, &mut pictures));
+        assert!(previews.pending.is_some());
+        assert!(previews.loaded.is_empty());
+
+        tx.send(Some(ColorImage::filled([1, 1], egui::Color32::RED)))
+            .unwrap();
+        previews.reap_discarded();
+        assert!(previews.pending.is_none());
+        assert!(!previews.update(&ctx, &vault, note, &mut pictures));
+        assert!(pictures[0].texture.is_none());
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Some(ColorImage::filled([1, 1], egui::Color32::BLUE)))
+            .unwrap();
+        previews.pending = Some(Decode {
+            target: Some(pictures[0].target.clone()),
+            result: rx,
+        });
+        assert!(previews.update(&ctx, &vault, note, &mut pictures));
+        assert!(pictures[0].texture.is_some());
+        assert!(!previews.update(&ctx, &vault, note, &mut pictures));
+    }
 
     #[test]
     fn pastes_imports_and_reuses_local_images_without_overwriting() {

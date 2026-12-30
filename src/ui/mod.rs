@@ -439,7 +439,7 @@ impl Dialog {
                 } else {
                     let input = ui.add(
                         TextEdit::singleline(&mut self.name)
-                            .hint_text("Note name")
+                            .hint_text("File name")
                             .desired_width(f32::INFINITY)
                             .frame(
                                 Frame::NONE

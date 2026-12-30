@@ -240,9 +240,7 @@ impl Vault {
         }
         let absolute = self.checked_path(&path, true)?;
         let mut file = File::create_new(absolute)?;
-        let raw = content
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("# {}\n\n", title(&path)));
+        let raw = content.unwrap_or_default().to_owned();
         file.write_all(raw.as_bytes())?;
         file.sync_all()?;
         if let Err(index) = self.files.binary_search(&path) {

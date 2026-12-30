@@ -37,8 +37,8 @@ Click the moon or sun at the bottom right of the sidebar to switch between
 light and dark. The app follows macOS until you make your first choice,
 then remembers it outside the vault.
 
-Use **New note** and enter a title. A name like `Projects/Launch` creates
-`Projects/Launch.md` and any missing folders. Existing files are protected.
+Use **New note** and enter a file name. A name like `Projects/Launch` creates
+an empty `Projects/Launch.md` and any missing folders. Existing files are protected.
 
 ## Live Markdown
 
@@ -156,6 +156,10 @@ It warms up each operation, then reports nine batches of 100 iterations
 in nanoseconds per operation. Drawing includes egui layout and tessellation.
 Switching alternates between two open notes at opposite ends of the list.
 The timings exclude disk access, editor layout and GPU rendering.
+
+Run `cargo test --locked --release editor_timings -- --ignored --nocapture`
+to measure warm editor frames in Live and Source on an 87,600-byte note.
+The test reports seven batches of 30 frames without disk access or GPU drawing.
 
 Inter is bundled under the [SIL Open Font License](assets/fonts/OFL.txt).
 Toolbar icons come from [Phosphor](https://phosphoricons.com/) via
