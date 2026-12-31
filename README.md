@@ -42,17 +42,54 @@ an empty `Projects/Launch.md` and any missing folders. Existing files are protec
 
 ## Live Markdown
 
-Type `# ` for a heading, `**bold**`, `_italic_`, `~~strikethrough~~` or
-inline code with backticks. The line you type stays in Markdown until you
-press Return. Existing notes open rendered in **Live**. Clicking a task box
-toggles its Markdown marker. Put the caret inside formatted text to reveal
-inline syntax. **Source** shows the complete Markdown. Copying preserves the
-source.
+Existing notes open rendered in **Live**. Press **⌘E** to switch to
+**Source**. Put the caret inside formatted text to reveal its syntax.
+Copying preserves the original Markdown.
 
-Select text and use the toolbar to apply a color. The five choices are blue,
-green, orange, red and purple. For example, a green selection is stored as
-`<span style="color: green">text</span>`. Other HTML stays visible as text.
-The app never runs scripts or fetches remote content.
+- Press Space after a heading, list, task, toggle or quote marker to render
+  the block as you type.
+- Finish `**bold**`, `*italic*`, `~strike~` or inline code to render it on the
+  closing delimiter. Completed links and equations also render as you type.
+- Press Return to render pasted Markdown or finish a draft line. Type
+  `---` on its own line to insert a divider.
+
+Select text and open **Text color and highlight** to change the foreground or
+background. Each column has a default option and nine colors. Text color uses
+`<span style="color: green">text</span>`. Rusty Notes also reads Notion spans
+like `<span color="green">text</span>` and `<span color="yellow_bg">text</span>`.
+Only recognized formatting tags and colors are styled. The app never runs
+scripts or fetches remote content.
+
+### Lists, quotes and callouts
+
+- Use `- `, `* `, `+ ` or `• ` for bullets and `1. ` for a numbered list.
+- Start a task with `[] `, `[ ] ` or `- [ ] `. Click its box to check or
+  uncheck it. Completed tasks use `[x]` and appear crossed out.
+- Type a double quote and Space for a quotation. Markdown quotes that start
+  with `> ` also render as quotes.
+- Type `>` and Space to make a toggle. Rusty Notes saves it with
+  `> [!toggle]` on the title line. Indent each child below the title with
+  Tab or two spaces. Click the arrow to fold or unfold the group.
+- Wrap a callout in `<aside>` and `</aside>` on separate lines. The same
+  works with `<callout>` and `</callout>`. The body can contain Markdown.
+
+### Tables and equations
+
+Use a pipe table with a header and a separator row. Colons indicate left,
+center or right alignment. If the columns are too wide for the window, the
+editor keeps the separators and wraps the rows.
+
+```md
+| Item | Quantity |
+| :--- | ---: |
+| Notebooks | 3 |
+| Pens | 12 |
+```
+
+Use `$x^2$` for inline math and `$$` around a display equation. Click inside
+an equation to edit the LaTeX. Typesetting runs locally. The first 64
+equations can preview, with a 4 KiB limit per expression and bounded image
+dimensions. Unsupported or oversized expressions keep their Markdown.
 
 ### Code and pictures
 
@@ -103,7 +140,7 @@ Hold Command with each key.
 | N | Create a note |
 | P | Find a note by path |
 | R | Refresh the file list and images |
-| B / I / K | Apply bold, italic or a wiki link |
+| B / I / U / K | Apply bold, italic, underline or a wiki link |
 | E | Switch between live and source view |
 | S | Save pending edits |
 | W | Close the active note |
@@ -145,7 +182,8 @@ cargo test --locked
 
 The tests use temporary vaults and simulated editor input. See
 [ADR 0001](docs/decisions/0001-local-markdown-editor.md) for the design,
-tradeoffs and initial memory measurements. The app indexes paths in memory
+tradeoffs and initial memory measurements. [ADR 0002](docs/decisions/0002-notion-markdown.md)
+covers Markdown compatibility and rendering limits. The app indexes paths in memory
 and lays out the active note as a whole. Large individual documents can still
 be expensive. File scanning and saves currently run on the UI thread.
 
@@ -164,3 +202,6 @@ The test reports seven batches of 30 frames without disk access or GPU drawing.
 Inter is bundled under the [SIL Open Font License](assets/fonts/OFL.txt).
 Toolbar icons come from [Phosphor](https://phosphoricons.com/) via
 `egui-phosphor`.
+
+Equation previews use [latex-rust](https://crates.io/crates/latex-rust)
+and STIX Two fonts. See the [renderer and font notices](assets/licenses/latex-rust.txt).

@@ -34,6 +34,17 @@ pub fn configure(ctx: &Context) {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .insert(0, "Inter".into());
+    // Use the existing math face as a local fallback for checkbox symbols
+    // on systems that lack a suitable symbol font.
+    fonts.font_data.insert(
+        "STIX Two Math".into(),
+        egui::FontData::from_static(latex_rust::STIX_TWO_MATH_OTF).into(),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("STIX Two Math".into());
     // Icons are centered in their own boxes. The fallback-font baseline
     // adjustment in egui_phosphor would shift them down beside Inter.
     fonts.font_data.insert(
@@ -177,6 +188,42 @@ fn row(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
+fn color_menu(ui: &mut Ui, action: &mut Option<Action>) {
+    let p = colors(ui);
+    let button = tool(ui, icon::TEXT_A_UNDERLINE, "Text color and highlight");
+    egui::Popup::menu(&button).show(|ui| {
+        egui::Grid::new("color choices")
+            .spacing(vec2(8.0, 2.0))
+            .show(ui, |ui| {
+                ui.label(strong("Text", 12.0, p.muted));
+                ui.label(strong("Highlight", 12.0, p.muted));
+                ui.end_row();
+                for index in std::iter::once(None).chain((0..COLOR_NAMES.len()).map(Some)) {
+                    let choice = index.map(|i| COLOR_NAMES[i]);
+                    let name = choice.unwrap_or("default");
+                    let ink = index.map_or(p.ink, |i| p.colors[i]);
+                    let bg = index.map_or(p.paper, |i| p.highlight(i));
+                    let text =
+                        Button::new((symbol(icon::TEXT_AA, 16.0, ink), label(name, 14.0, p.ink)))
+                            .frame_when_inactive(false);
+                    let highlight = Button::new(label(name, 14.0, p.ink))
+                        .fill(bg)
+                        .min_size(vec2(82.0, 24.0));
+                    for (button, op) in [
+                        (text, Format::Color(choice)),
+                        (highlight, Format::Highlight(choice)),
+                    ] {
+                        if ui.add(button).clicked() {
+                            *action = Some(Action::Format(op));
+                            ui.close();
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
 pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Option<Action>) {
     let p = colors(ui);
     Panel::top("format tools")
@@ -201,6 +248,11 @@ pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Opt
                     (icon::TEXT_B, format!("Bold  {CMD}B"), Format::Bold),
                     (icon::TEXT_ITALIC, format!("Italic  {CMD}I"), Format::Italic),
                     (
+                        icon::TEXT_UNDERLINE,
+                        format!("Underline  {CMD}U"),
+                        Format::Underline,
+                    ),
+                    (
                         icon::TEXT_STRIKETHROUGH,
                         "Strikethrough".into(),
                         Format::Strike,
@@ -220,29 +272,7 @@ pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Opt
                 if tool(ui, icon::IMAGE, "Insert image").clicked() {
                     *action = Some(Action::InsertImage);
                 }
-                let button = tool(ui, icon::TEXT_A_UNDERLINE, "Text color");
-                egui::Popup::menu(&button).show(|ui| {
-                    ui.set_min_width(122.0);
-                    for (name, color) in std::iter::once(("default", p.ink))
-                        .chain(COLOR_NAMES.into_iter().zip(p.colors))
-                    {
-                        if ui
-                            .add(
-                                Button::new((
-                                    symbol(icon::TEXT_AA, 17.0, color),
-                                    label(name, 14.0, p.ink),
-                                ))
-                                .frame_when_inactive(false),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(Action::Format(Format::Color(
-                                (name != "default").then_some(name),
-                            )));
-                            ui.close();
-                        }
-                    }
-                });
+                color_menu(ui, action);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (glyph, state, color) = if tab.save_error.is_some() {
                         (icon::WARNING_CIRCLE, "Save failed", p.colors[3])
@@ -299,7 +329,7 @@ pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Opt
                         }
                         if ui
                             .add(button)
-                            .on_hover_text(format!("{name} view  {CMD}E"))
+                            .on_hover_text(format!("{name} view"))
                             .clicked()
                             && !selected
                         {

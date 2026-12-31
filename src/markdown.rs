@@ -1,9 +1,24 @@
 //! Markdown offsets are byte ranges. egui cursors count Unicode scalar values.
 //! Every replacement keeps exactly one scalar per source scalar and all line breaks.
+mod blocks;
+mod callout;
+mod inline;
+mod layout;
+mod links;
+mod notion;
+mod table;
+#[cfg(test)]
+mod tests_live;
+pub use inline::{color_span, preceding_color};
+#[cfg(target_os = "macos")]
+pub use links::is_web_url;
+pub use links::{Destination, Link};
+pub use table::Grid;
+
 use std::ops::Range;
 
-use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
-use linkify::{LinkFinder, LinkKind};
+use eframe::egui::Color32;
+use linkify::LinkFinder;
 use pulldown_cmark::{
     CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
 };
@@ -11,10 +26,12 @@ use pulldown_cmark::{
 use crate::{
     code::Block,
     images::{Picture, Target},
-    theme::{COLOR_NAMES, Palette},
+    math::Equation,
 };
 
 const HIDDEN: char = '\u{2060}';
+
+pub const TOGGLE_MARKER: &str = "> [!toggle] ";
 
 pub fn byte_at(text: &str, character: usize) -> usize {
     text.char_indices()
@@ -22,80 +39,34 @@ pub fn byte_at(text: &str, character: usize) -> usize {
         .map_or(text.len(), |(i, _)| i)
 }
 
-pub fn color_span(name: &str) -> String {
-    format!("<span style=\"color: {name}\">")
-}
-
-fn span_color(tag: &str) -> Option<usize> {
-    let value = tag
-        .strip_prefix("<span style=\"color:")?
-        .strip_suffix("\">")?
-        .trim()
-        .trim_end_matches(';')
-        .trim();
-    COLOR_NAMES.iter().position(|name| *name == value)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Destination {
-    Note,
-    Wiki,
-    Web,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Link {
-    pub target: String,
-    pub destination: Destination,
-    pub label: Range<usize>,
-}
-
-/// Only HTTP(S) destinations can leave the editor. In particular, never
-/// forward an arbitrary URI scheme or a file path to the system URL handler.
-pub fn is_web_url(target: &str) -> bool {
-    let Some((scheme, rest)) = target.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-        && !authority.is_empty()
-        && !authority.contains('@')
-        && !target.contains(['\\', '<', '>'])
-        && !target.chars().any(|c| c.is_control() || c.is_whitespace())
-}
-
-fn web_address(target: &str, finder: &LinkFinder) -> Option<String> {
-    if is_web_url(target) {
-        return Some(target.to_owned());
-    }
-    // Preserve relative note paths and filenames, including bare "Plan.md".
-    let path = target.split(['?', '#']).next().unwrap_or_default();
-    if target.contains("://") || crate::vault::is_markdown(std::path::Path::new(path)) {
-        return None;
-    }
-    let candidate = finder.links(target).next()?;
-    if candidate.as_str() != target || *candidate.kind() != LinkKind::Url {
-        return None;
-    }
-    let address = format!("https://{target}");
-    is_web_url(&address).then_some(address)
-}
-
 enum Effect {
     Picture(usize),
+    Equation(usize),
+    CalloutBoundary,
+    TableRow(bool),
+    TableRule,
+    TableGap,
+    Cell,
     Block,
     Fence(bool),
     Token(Color32),
     Heading(u8),
     Bold,
     Italic,
+    Underline,
+    Background(usize),
     Strike,
+    Completed,
+    ListNumber,
+    Disclosure(usize),
+    Children(usize),
     Code,
     Quote,
     Link,
     Color(usize),
     Syntax(Range<usize>),
     Symbol(char),
+    Decoded(String),
 }
 
 struct Mark {
@@ -106,11 +77,15 @@ struct Mark {
 #[derive(Default)]
 pub struct Markdown {
     marks: Vec<Mark>,
+    tables: Vec<table::Table>,
     pub links: Vec<Link>,
     pub blocks: Vec<Block>,
     pub pictures: Vec<Picture>,
+    pub equations: Vec<Equation>,
     pub tasks: Vec<Range<usize>>,
     pub rules: Vec<usize>,
+    pub callouts: Vec<Range<usize>>,
+    pub toggles: Vec<blocks::Toggle>,
 }
 
 impl Markdown {
@@ -151,28 +126,77 @@ impl Markdown {
         } else {
             source
         };
-        let options =
-            Options::ENABLE_STRIKETHROUGH | Options::ENABLE_WIKILINKS | Options::ENABLE_TASKLISTS;
+        let options = Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_WIKILINKS;
+        let callouts = callout::prepare(text, options, &mut doc);
+        let normalize_math = notion::needs_math_normalization(&callouts);
+        let prepared = notion::prepare(&callouts, options, &mut doc, dark, draft, normalize_math);
         let mut finder = LinkFinder::new();
         finder.url_must_have_scheme(false);
-        let mut spans = Vec::new();
+        let mut tags = inline::InlineTags::default();
+        let mut table = None;
         let mut in_link = false;
-        let mut in_code = false;
-        let mut in_image = false;
-        let events = Parser::new_ext(text, options).into_offset_iter();
-        for (event, range) in TextMergeWithOffset::new(events) {
+        let mut code_block = None;
+        let mut image_depth = 0;
+        let parser = Parser::new_ext(&prepared, options | Options::ENABLE_MATH);
+        for (_, definition) in parser.reference_definitions().iter() {
+            doc.mark(
+                definition.span.clone(),
+                Effect::Syntax(definition.span.clone()),
+            );
+        }
+        let mut decoded = Vec::new();
+        let mut code = false;
+        let mut images = 0_usize;
+        let events = parser
+            .into_offset_iter()
+            .inspect(|(event, range)| match event {
+                Event::Start(Tag::CodeBlock(_)) => code = true,
+                Event::End(TagEnd::CodeBlock) => code = false,
+                Event::Start(Tag::Image { .. }) => images += 1,
+                Event::End(TagEnd::Image) => images -= 1,
+                Event::Text(value) if !code && images == 0 => {
+                    let raw = &text[range.clone()];
+                    if raw.starts_with('&') && raw.ends_with(';') && value.as_ref() != raw {
+                        decoded.push((range.clone(), value.replace(['\r', '\n'], " ")));
+                    }
+                }
+                _ => {}
+            });
+        for (event, mut range) in TextMergeWithOffset::new(events) {
+            if matches!(
+                event,
+                Event::Start(
+                    Tag::Link {
+                        link_type: LinkType::Collapsed,
+                        ..
+                    } | Tag::Image {
+                        link_type: LinkType::Collapsed,
+                        ..
+                    }
+                )
+            ) && text[range.end..].starts_with("[]")
+            {
+                range.end += 2;
+            }
             let raw = &text[range.clone()];
             let start = range.start;
             match event {
-                Event::End(TagEnd::Image) => in_image = false,
-                _ if in_image => continue,
+                Event::End(TagEnd::Image) => image_depth -= 1,
+                Event::Start(Tag::Image { .. }) if image_depth > 0 => image_depth += 1,
+                _ if image_depth > 0 => continue,
                 Event::Start(Tag::Image {
                     link_type,
                     dest_url,
                     ..
                 }) => {
-                    in_image = true;
-                    if !raw.contains('\n') && !dest_url.contains(':') && !dest_url.starts_with('/')
+                    image_depth = 1;
+                    if table.is_none()
+                        && !raw.contains('\n')
+                        && !dest_url.contains(':')
+                        && !dest_url.starts_with('/')
                     {
                         let target = Target {
                             path: dest_url.into_string(),
@@ -186,39 +210,41 @@ impl Markdown {
                         });
                     }
                 }
+                Event::Start(Tag::Table(align)) => table = Some(table::Table::new(range, align)),
+                Event::Start(Tag::TableHead | Tag::TableRow) => {
+                    if let Some(table) = &mut table {
+                        table.row(range);
+                    }
+                }
+                Event::Start(Tag::TableCell) => {
+                    if let Some(table) = &mut table {
+                        table.cell(range);
+                    }
+                }
+                Event::End(TagEnd::Table) => {
+                    if let Some(table) = table.take() {
+                        table.finish(text, &mut doc);
+                    }
+                }
+                Event::End(TagEnd::Paragraph) => tags.clear(),
+                Event::InlineMath(latex) | Event::DisplayMath(latex) => {
+                    let double = raw.starts_with("$$");
+                    let standalone = notion::on_own_line(text, &range);
+                    // Retain native multiline equations inside a container.
+                    let nested = double && raw.contains('\n') && !standalone;
+                    if (!normalize_math || nested) && !draft.is_some_and(|i| range.contains(&i)) {
+                        let n = if double { 2 } else { 1 };
+                        doc.mark(start..start + n, Effect::Syntax(range.clone()));
+                        doc.mark(range.end - n..range.end, Effect::Syntax(range.clone()));
+                        doc.equation(range, &latex, double && (standalone || nested), dark);
+                    }
+                }
                 Event::Rule => {
                     doc.rules.push(start);
                     doc.mark(range, Effect::Symbol(HIDDEN));
                 }
                 Event::Start(Tag::Heading { level, .. }) => {
-                    let content = raw.trim_end_matches(['\r', '\n']);
-                    let heading = if let Some((heading, underline)) = content.rsplit_once('\n')
-                        && underline.trim().starts_with(['=', '-'])
-                    {
-                        doc.mark(
-                            start + heading.len() + 1..start + content.len(),
-                            Effect::Symbol(HIDDEN),
-                        );
-                        heading
-                    } else {
-                        content
-                    };
-                    doc.mark(start..start + heading.len(), Effect::Heading(level as u8));
-                    if content.starts_with('#') {
-                        let prefix = content.len()
-                            - content
-                                .trim_start_matches('#')
-                                .trim_start_matches([' ', '\t'])
-                                .len();
-                        let marker = start..start + prefix;
-                        doc.mark(marker.clone(), Effect::Syntax(marker));
-                        let suffix = content.trim_end().trim_end_matches('#');
-                        if suffix.ends_with([' ', '\t']) && suffix.len() < content.trim_end().len()
-                        {
-                            let mark = start + suffix.len()..start + content.len();
-                            doc.mark(mark.clone(), Effect::Syntax(mark));
-                        }
-                    }
+                    doc.heading(raw, start, level as u8);
                 }
                 Event::Start(Tag::Strong) => doc.delimited(range, 2, 2, Effect::Bold),
                 Event::Start(Tag::Emphasis) => doc.delimited(range, 1, 1, Effect::Italic),
@@ -228,245 +254,117 @@ impl Markdown {
                 }
                 Event::Code(_) => {
                     let n = raw.len() - raw.trim_start_matches('`').len();
-                    doc.delimited(range, n, n, Effect::Code);
-                }
-                Event::Start(Tag::CodeBlock(kind)) => {
-                    in_code = true;
-                    doc.mark(range.clone(), Effect::Block);
-                    if let CodeBlockKind::Fenced(_) = kind {
-                        let block = Block::fenced(text, range.clone());
-                        doc.mark(start..block.body.start, Effect::Fence(true));
-                        doc.mark(block.body.end..range.end, Effect::Fence(false));
-                        block.highlight(source, dark, |span, color| {
-                            doc.mark(span, Effect::Token(color))
-                        });
-                        doc.blocks.push(block);
-                    }
-                }
-                Event::End(TagEnd::CodeBlock) => in_code = false,
-                Event::Start(Tag::BlockQuote(_)) => {
-                    doc.mark(range, Effect::Quote);
-                    let mut pos = start;
-                    for line in raw.split_inclusive('\n') {
-                        if line.starts_with('>') {
-                            doc.mark(pos..pos + 1, Effect::Symbol('┃'));
-                        }
-                        pos += line.len();
-                    }
-                }
-                Event::Start(Tag::Item) if raw.starts_with(['-', '+', '*']) => {
-                    if raw
-                        .get(2..5)
-                        .is_some_and(|s| matches!(s, "[ ]" | "[x]" | "[X]"))
-                    {
-                        doc.mark(start..start + 2, Effect::Syntax(start..start + 2));
+                    let effect = if table.as_ref().is_some_and(table::Table::single_column) {
+                        Effect::Block
                     } else {
-                        doc.mark(start..start + 1, Effect::Symbol('•'));
+                        Effect::Code
+                    };
+                    doc.delimited(range, n, n, effect);
+                }
+                Event::Start(Tag::CodeBlock(kind)) => code_block = Some((kind, start)),
+                Event::Text(_) if code_block.is_some() => {
+                    if let Some((_, body_end)) = &mut code_block {
+                        *body_end = range.end;
                     }
                 }
-                Event::TaskListMarker(done) => {
-                    doc.tasks.push(range.clone());
-                    doc.mark(range, Effect::Symbol(if done { '☑' } else { '☐' }));
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some((kind, body_end)) = code_block.take() {
+                        let block = matches!(kind, CodeBlockKind::Fenced(_)).then(|| {
+                            let mut block = Block::fenced(&prepared, range.clone());
+                            if draft.is_none() {
+                                block.body.end = body_end.max(block.body.start);
+                            }
+                            block
+                        });
+                        doc.code_block(source, range, block, dark);
+                    }
                 }
+                Event::Start(Tag::BlockQuote(_)) => doc.quote(text, range),
+                Event::Start(Tag::Item) => doc.item(text, range),
+                Event::TaskListMarker(done) => doc.task(text, range, done),
                 Event::Start(Tag::Link {
                     link_type,
                     dest_url,
                     ..
                 }) => {
                     in_link = true;
-                    let wiki = matches!(link_type, LinkType::WikiLink { .. });
-                    let (left, right) = match link_type {
-                        LinkType::WikiLink { has_pothole: true } => {
-                            (raw.find('|').unwrap_or(1) + 1, 2)
-                        }
-                        LinkType::WikiLink { has_pothole: false } => (2, 2),
-                        LinkType::Inline => (1, raw.rfind("](").map_or(1, |i| raw.len() - i)),
-                        LinkType::Autolink => (1, 1),
-                        LinkType::Reference | LinkType::Collapsed => {
-                            (1, raw.find("][").map_or(1, |i| raw.len() - i))
-                        }
-                        LinkType::Shortcut => (1, 1),
-                        _ => continue,
-                    };
-                    let (destination, target) = if let Some(url) = web_address(&dest_url, &finder) {
-                        (Destination::Web, url)
-                    } else if dest_url.is_empty()
-                        || dest_url.contains([':', '\\'])
-                        || dest_url.starts_with(['/', '#'])
-                    {
-                        continue;
-                    } else {
-                        (
-                            if wiki {
-                                Destination::Wiki
-                            } else {
-                                Destination::Note
-                            },
-                            dest_url.into_string(),
-                        )
-                    };
-                    if left + right < range.len() {
-                        doc.links.push(Link {
-                            target,
-                            destination,
-                            label: start + left..range.end - right,
-                        });
-                        doc.delimited(range, left, right, Effect::Link);
-                    }
+                    doc.link(raw, range, link_type, dest_url, &finder);
                 }
                 Event::End(TagEnd::Link) => in_link = false,
-                Event::Text(_) if !in_code && !in_link => {
-                    for found in finder
-                        .links(raw)
-                        .filter(|link| *link.kind() == LinkKind::Url)
-                    {
-                        if let Some(target) = web_address(found.as_str(), &finder) {
-                            let label = start + found.start()..start + found.end();
-                            doc.mark(label.clone(), Effect::Link);
-                            doc.links.push(Link {
-                                target,
-                                destination: Destination::Web,
-                                label,
-                            });
-                        }
+                Event::Text(_) if !in_link => {
+                    if table.is_none() {
+                        doc.line_prefix(text, raw, start);
                     }
+                    doc.bare_urls(text, &prepared, range, &finder);
                 }
-                Event::InlineHtml(_) if raw.starts_with("<span ") || raw == "<span>" => {
-                    spans.push(span_color(raw).map(|color| (range, color)));
-                }
-                Event::InlineHtml(_) if raw == "</span>" => {
-                    if let Some(Some((opener, color))) = spans.pop() {
-                        doc.delimited(
-                            opener.start..range.end,
-                            opener.len(),
-                            range.len(),
-                            Effect::Color(color),
-                        );
-                    }
-                }
-                Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item) => spans.clear(),
+                Event::InlineHtml(_) => tags.visit(&mut doc, raw, range),
+                Event::End(TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell) => tags.clear(),
                 _ => {}
             }
         }
+        for (range, value) in decoded {
+            doc.mark(range, Effect::Decoded(value));
+        }
+        doc.order_equations();
         // Outer styles apply before inner styles, including nested colors.
         doc.marks
             .sort_by_key(|mark| (mark.range.start, std::cmp::Reverse(mark.range.end)));
         doc
     }
 
-    /// Sweep the boundaries of overlapping styles, never allocate a style per character.
-    pub fn layout(&self, text: &str, caret: Option<usize>, width: f32, p: &Palette) -> LayoutJob {
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = width;
-        let mut pending = self.marks.iter().peekable();
-        let mut active: Vec<&Mark> = Vec::new();
-        let mut pos = 0;
-        while pos < text.len() {
-            active.retain(|m| m.range.end > pos);
-            while let Some(mark) = pending.next_if(|m| m.range.start == pos) {
-                active.push(mark);
-            }
-            let mut end = pending.peek().map_or(text.len(), |m| m.range.start);
-            let mut fmt = TextFormat {
-                font_id: FontId::proportional(17.0),
-                line_height: Some(27.0),
-                color: p.ink,
-                ..Default::default()
-            };
-            let mut substitute = None;
-            let mut bold = false;
-            let mut picture = None;
-            for mark in &active {
-                end = end.min(mark.range.end);
-                match &mark.effect {
-                    Effect::Picture(i) => picture = self.pictures[*i].size(width),
-                    Effect::Block => {
-                        fmt.font_id = FontId::monospace(15.0);
-                        fmt.line_height = Some(23.0);
-                        fmt.color = p.ink;
-                    }
-                    Effect::Token(color) => fmt.color = *color,
-                    Effect::Fence(opening) => {
-                        fmt.line_height = Some(if *opening { 36.0 } else { 12.0 });
-                        substitute = Some(HIDDEN);
-                    }
-                    Effect::Heading(level) => {
-                        let size = match level {
-                            1 => 34.0,
-                            2 => 24.0,
-                            3 => 20.0,
-                            _ => 18.0,
-                        };
-                        fmt.font_id.size = size;
-                        fmt.line_height = Some(size + 13.0);
-                        bold = true;
-                    }
-                    Effect::Bold => bold = true,
-                    Effect::Italic => fmt.italics = true,
-                    Effect::Strike => fmt.strikethrough = Stroke::new(1.0, p.muted),
-                    Effect::Code => {
-                        fmt.font_id = FontId::monospace(15.0);
-                        fmt.color = p.code;
-                        fmt.background = p.code_bg;
-                        fmt.background_corner_radius = 3.into();
-                    }
-                    Effect::Quote => fmt.color = p.muted,
-                    Effect::Color(color) => fmt.color = p.colors[*color],
-                    Effect::Link => {
-                        fmt.color = p.accent;
-                        fmt.underline = Stroke::new(1.0, p.accent);
-                    }
-                    Effect::Syntax(span) => {
-                        if caret.is_some_and(|p| span.start < p && p < span.end) {
-                            fmt.color = p.muted;
-                        } else {
-                            substitute = Some(HIDDEN);
-                        }
-                    }
-                    Effect::Symbol(symbol) => {
-                        substitute = Some(*symbol);
-                        fmt.color = p.accent;
-                    }
-                }
-            }
-            if bold {
-                fmt.coords.push("wght", 700.0);
-            }
-            let part = &text[pos..end];
-            if let Some(size) = picture {
-                // Use the first and last marker for visual line breaks when a
-                // picture shares its source line with prose. Cursor counts stay exact.
-                let before = pos > 0 && !text[..pos].ends_with('\n');
-                let after = end < text.len() && !text[end..].starts_with('\n');
-                if before {
-                    job.append("\n", 0.0, fmt.clone());
-                }
-                let count = part.chars().count() - usize::from(before) - usize::from(after);
-                let mut image = fmt.clone();
-                image.line_height = Some(size.y + 12.0);
-                job.append(&HIDDEN.to_string().repeat(count), 0.0, image);
-                if after {
-                    job.append("\n", 0.0, fmt);
-                }
-            } else if let Some(symbol) = substitute {
-                let mut chars = part.chars();
-                let first = chars.next().unwrap();
-                let mut glyphs = String::new();
-                glyphs.push(if first == '\n' { '\n' } else { symbol });
-                glyphs.extend(chars.map(|c| if c == '\n' { c } else { HIDDEN }));
-                job.append(&glyphs, 0.0, fmt);
-            } else {
-                job.append(part, 0.0, fmt);
-            }
-            pos = end;
+    pub fn completes_inline(&self, at: usize, typed: char) -> bool {
+        self.marks.iter().any(|mark| {
+            mark.range.end == at
+                && matches!(
+                    (&mark.effect, typed),
+                    (Effect::Bold | Effect::Italic, '*' | '_')
+                        | (Effect::Strike, '~')
+                        | (Effect::Code, '`')
+                        | (Effect::Underline, '>')
+                        | (Effect::Link, ')' | ']' | '>' | ' ')
+                        | (Effect::Equation(_), '$')
+                )
+        })
+    }
+
+    fn order_equations(&mut self) {
+        if self
+            .equations
+            .is_sorted_by_key(|equation| equation.range.start)
+        {
+            return;
         }
-        job
+        let mut numbered: Vec<_> = self.equations.drain(..).enumerate().collect();
+        numbered.sort_unstable_by_key(|(_, equation)| equation.range.start);
+        let mut indices = vec![0; numbered.len()];
+        for (old, equation) in numbered {
+            indices[old] = self.equations.len();
+            self.equations.push(equation);
+        }
+        for mark in &mut self.marks {
+            if let Effect::Equation(index) = &mut mark.effect {
+                *index = indices[*index];
+            }
+        }
+    }
+
+    fn equation(&mut self, range: Range<usize>, latex: &str, display: bool, dark: bool) {
+        if let Some(eq) = Equation::new(
+            range.clone(),
+            latex,
+            display,
+            crate::theme::palette(dark).ink,
+        ) {
+            self.mark(range, Effect::Equation(self.equations.len()));
+            self.equations.push(eq);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::FontId;
 
     fn visible(text: &str, caret: Option<usize>) -> String {
         let job =
@@ -618,6 +516,13 @@ mod tests {
         ] {
             assert!(Markdown::parse(raw, None, false).links.is_empty(), "{raw}");
         }
+        let passive =
+            "person@example.org [Mail](mailto:person@example.org) [Heading](#title) [Root](/path)";
+        assert_eq!(
+            visible(passive, None),
+            "person@example.org Mail Heading Root"
+        );
+        assert!(Markdown::parse(passive, None, false).links.is_empty());
     }
 
     #[test]

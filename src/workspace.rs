@@ -20,6 +20,8 @@ pub struct Tab {
     pub source: bool,
     /// Byte offset of the line being typed. Independent of focus and autosave.
     pub draft_line: Option<usize>,
+    /// Keep the current line rendered after a typing shortcut takes effect.
+    pub rendered_line: Option<usize>,
     pub save_error: Option<String>,
     pub words: usize,
     edited: Option<Instant>,
@@ -35,6 +37,7 @@ impl Tab {
             external: None,
             source: false,
             draft_line: None,
+            rendered_line: None,
             save_error: None,
             edited: None,
         }

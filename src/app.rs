@@ -186,6 +186,8 @@ impl App {
                     Action::Source => {
                         if let Some(tab) = ws.tabs.get_mut(ws.active) {
                             tab.source = !tab.source;
+                            tab.draft_line = None;
+                            tab.rendered_line = None;
                             self.editor.focus = true;
                         }
                     }
@@ -295,6 +297,7 @@ impl App {
         for (key, format) in [
             (Key::B, Format::Bold),
             (Key::I, Format::Italic),
+            (Key::U, Format::Underline),
             (Key::K, Format::Link),
         ] {
             if pressed(key) {
@@ -315,13 +318,13 @@ impl App {
             let focused = self.editor.focused(&ctx);
             action = ctx.input(|i| {
                 if !i.raw.dropped_files.is_empty() {
-                    let files: Vec<_> = i
+                    let files = i
                         .raw
                         .dropped_files
                         .iter()
                         .map(|f| f.path().to_path_buf())
                         .collect();
-                    return (!files.is_empty()).then_some(Action::DropFiles(files));
+                    return Some(Action::DropFiles(files));
                 }
                 i.events.iter().find_map(|event| match event {
                     egui::Event::PasteImage(image) if focused => {

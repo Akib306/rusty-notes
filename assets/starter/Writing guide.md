@@ -3,9 +3,39 @@
 Switch to **Source** to see how these examples are written.
 
 ## Format a line
-Start a heading with `#` and a space. Try **bold**, _italics_, ~~strikethrough~~ or `inline code`. Press Return to render the line.
+Start a heading with `#` and Space. Try **bold**, _italics_, ~~strikethrough~~
+or `inline code` and watch the formatting appear when you finish typing the
+closing delimiter. Press Return to render a draft line or pasted Markdown.
 
 > Your notes stay editable in any Markdown editor.
+
+Select a phrase and press **⌘U** to <u>underline it</u>. The color menu
+changes the <span color="green">text</span> or <span color="yellow_bg">highlight</span>.
+
+## Organize a note
+
+[] Click the box to finish this task
+[x] A completed task
+
+> [!toggle] Packing list
+  - Notebook
+  - Pencil
+
+Type `>` and Space to start a toggle. Indent children below it with Tab or
+two spaces. Click the arrow to fold the list.
+
+<aside>
+💡 Press **⌘E** to see the Markdown behind this callout.
+</aside>
+
+## Compare values
+
+| Square side | Area |
+| :--- | ---: |
+| 2 | 4 |
+| 3 | 9 |
+
+Use $A = s^2$ for the area. Click in the formula to edit it.
 
 ## Follow a link
 Use `[[Welcome]]` to link by name. Give it a label with [[Welcome|Back to Welcome]], or follow [a relative path](Welcome.md). Paste a web address and press Return to make it clickable. Web links open in your default browser.

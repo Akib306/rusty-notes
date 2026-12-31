@@ -1,7 +1,9 @@
 //! Appearance is a view preference. Stored Markdown colors keep the same names.
 use eframe::egui::{Color32, Ui};
 
-pub const COLOR_NAMES: [&str; 5] = ["blue", "green", "orange", "red", "purple"];
+pub const COLOR_NAMES: [&str; 9] = [
+    "blue", "green", "orange", "red", "purple", "gray", "brown", "yellow", "pink",
+];
 
 pub struct Palette {
     pub paper: Color32,
@@ -18,7 +20,7 @@ pub struct Palette {
     pub code_bg: Color32,
     pub notice: Color32,
     pub notice_bg: Color32,
-    pub colors: [Color32; 5],
+    pub colors: [Color32; COLOR_NAMES.len()],
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -46,6 +48,10 @@ pub const LIGHT: Palette = Palette {
         rgb(168, 77, 14),
         rgb(195, 47, 69),
         rgb(130, 65, 180),
+        rgb(99, 103, 121),
+        rgb(134, 83, 59),
+        rgb(144, 104, 0),
+        rgb(175, 53, 119),
     ],
 };
 
@@ -70,6 +76,10 @@ pub const DARK: Palette = Palette {
         rgb(255, 173, 107),
         rgb(255, 139, 150),
         rgb(203, 160, 255),
+        rgb(170, 173, 194),
+        rgb(219, 168, 146),
+        rgb(244, 202, 89),
+        rgb(252, 151, 206),
     ],
 };
 
@@ -91,6 +101,10 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 }
 
 impl Palette {
+    pub fn highlight(&self, index: usize) -> Color32 {
+        self.paper.lerp_to_gamma(self.colors[index], 0.18)
+    }
+
     // Syntax themes have their own backgrounds. Keep comments and punctuation
     // legible on the actual code surface in both appearances.
     pub fn token_color(&self, mut color: Color32) -> Color32 {

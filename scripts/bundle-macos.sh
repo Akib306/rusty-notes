@@ -12,6 +12,8 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
 
 mkdir -p "$contents/MacOS" "$contents/Resources" "$icons"
 install -m 755 "$release/rusty-notes" "$contents/MacOS/rusty-notes"
+install -m 644 assets/licenses/latex-rust.txt "$contents/Resources/latex-rust.txt"
+install -m 644 assets/fonts/OFL.txt "$contents/Resources/Inter-OFL.txt"
 for size in 16 32 128 256 512; do
     sips --resampleWidth "$size" assets/icon-1024.png --out "$icons/icon_${size}x${size}.png" >/dev/null
     sips --resampleWidth "$((size * 2))" assets/icon-1024.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null

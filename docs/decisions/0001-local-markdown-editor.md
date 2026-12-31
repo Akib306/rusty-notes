@@ -6,7 +6,7 @@ Accepted on 2026-12-29
 
 A writer should be able to open an existing folder, follow a link to a related
 note and edit both files offline. Keep the line under construction readable as
-Markdown and render it when the writer presses Return. A folder with thousands of notes should cost
+Markdown until the writer completes an input shortcut or presses Return. A folder with thousands of notes should cost
 little memory until the writer opens those notes. The MVP targets macOS. Other desktop platforms are deferred.
 
 ## Decision

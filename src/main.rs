@@ -7,6 +7,8 @@ mod images;
 #[cfg(target_os = "macos")]
 mod macos;
 mod markdown;
+mod math;
+mod preview;
 mod session;
 mod theme;
 mod ui;
