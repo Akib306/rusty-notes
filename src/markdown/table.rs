@@ -19,6 +19,72 @@ struct Row {
     cells: Vec<Range<usize>>,
 }
 
+pub enum TableStep {
+    Select(Range<usize>),
+    AddRow { at: usize, columns: usize },
+}
+
+impl Markdown {
+    fn cell_at(&self, selected: Range<usize>) -> Option<(&Table, usize, usize)> {
+        let index = self
+            .tables
+            .partition_point(|t| t.range.end < selected.start);
+        let table = self.tables.get(index)?;
+        let row = table
+            .rows
+            .partition_point(|r| r.range.start <= selected.start)
+            .checked_sub(1)?;
+        let line = table.rows.get(row)?;
+        let col = line.cells.iter().position(|cell| {
+            cell.start < line.range.end && cell.start <= selected.start && selected.end <= cell.end
+        })?;
+        Some((table, row, col))
+    }
+
+    pub fn in_table_cell(&self, at: usize) -> bool {
+        self.cell_at(at..at).is_some()
+    }
+
+    pub fn cell_content_at(&self, text: &str, at: usize) -> Option<Range<usize>> {
+        let (table, row, col) = self.cell_at(at..at)?;
+        Some(cell_content(text, &table.rows[row].cells[col]))
+    }
+
+    /// Navigate real source cells, skipping the rule and any trailing
+    /// placeholders pulldown-cmark synthesizes for short rows.
+    pub fn table_step(&self, text: &str, selected: Range<usize>, back: bool) -> Option<TableStep> {
+        let (table, row, col) = self.cell_at(selected)?;
+        let columns = table.align.len();
+        let mut index = row * columns + col;
+        loop {
+            index = if back {
+                index.checked_sub(1)?
+            } else {
+                index + 1
+            };
+            let Some(line) = table.rows.get(index / columns) else {
+                let at = text[..table.range.end].trim_end_matches(['\r', '\n']).len();
+                return Some(TableStep::AddRow { at, columns });
+            };
+            let cell = &line.cells[index % columns];
+            if cell.start == line.range.end {
+                continue;
+            }
+            return Some(TableStep::Select(cell_content(text, cell)));
+        }
+    }
+}
+
+fn cell_content(text: &str, cell: &Range<usize>) -> Range<usize> {
+    let raw = &text[cell.clone()];
+    let start = if raw.trim().is_empty() {
+        cell.start + usize::from(raw.starts_with(' '))
+    } else {
+        cell.start + raw.len() - raw.trim_start().len()
+    };
+    start..start + raw.trim().len()
+}
+
 impl Table {
     pub fn new(range: Range<usize>, align: Vec<Alignment>) -> Self {
         Self {

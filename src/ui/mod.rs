@@ -224,6 +224,54 @@ fn color_menu(ui: &mut Ui, action: &mut Option<Action>) {
     });
 }
 
+fn table_menu(ui: &mut Ui, action: &mut Option<Action>) {
+    let button = tool(ui, icon::TABLE, "Insert table");
+    egui::Popup::menu(&button).show(|ui| {
+        let p = colors(ui);
+        ui.label(strong("Insert table", 14.0, p.ink));
+        let cell = vec2(28.0, 24.0);
+        let (grid, response) = ui.allocate_exact_size(cell * vec2(6.0, 8.0), egui::Sense::click());
+        // Live flattens single-column tables. Start with a header and
+        // at least one editable body row.
+        let (columns, rows) = response.hover_pos().map_or((3, 3), |pos| {
+            let hit = (pos - grid.min) / cell;
+            (
+                (hit.x as usize + 1).clamp(2, 6),
+                (hit.y as usize + 1).clamp(2, 8),
+            )
+        });
+        for row in 0..8 {
+            for col in 0..6 {
+                let origin = grid.min + cell * vec2(col as f32, row as f32);
+                let rect = egui::Rect::from_min_size(origin, cell).shrink(2.0);
+                let (fill, stroke) = if col < columns && row < rows {
+                    (if row == 0 { p.accent } else { p.selected }, p.accent)
+                } else {
+                    (p.surface, p.border)
+                };
+                ui.painter().rect(
+                    rect,
+                    3,
+                    fill,
+                    Stroke::new(1.0, stroke),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        let size = format!("{columns} columns × {rows} rows");
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &size));
+        ui.label(strong(size, 13.0, p.accent));
+        ui.label(label("Includes a header row", 12.0, p.muted));
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            *action = Some(Action::Format(Format::Table { columns, rows }));
+            ui.close();
+        }
+    });
+}
+
 pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Option<Action>) {
     let p = colors(ui);
     Panel::top("format tools")
@@ -272,6 +320,7 @@ pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Opt
                 if tool(ui, icon::IMAGE, "Insert image").clicked() {
                     *action = Some(Action::InsertImage);
                 }
+                table_menu(ui, action);
                 color_menu(ui, action);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (glyph, state, color) = if tab.save_error.is_some() {
@@ -281,24 +330,32 @@ pub fn toolbar(ui: &mut Ui, tab: Option<&Tab>, collapsed: bool, action: &mut Opt
                     } else {
                         (icon::CHECK_CIRCLE, "Saved locally", p.colors[1])
                     };
+                    let count = if tab.words == 1 {
+                        "1 word".into()
+                    } else {
+                        format!("{} words", tab.words)
+                    };
                     if ui
                         .add(
                             Button::new(symbol(glyph, 17.0, color))
                                 .min_size(vec2(27.0, 30.0))
                                 .frame_when_inactive(false),
                         )
-                        .on_hover_text(format!("{state} · Save now  {CMD}S"))
+                        .on_hover_text(format!("{state} · {count} · Save now  {CMD}S"))
                         .clicked()
                     {
                         *action = Some(Action::Save);
                     }
-                    let count = if tab.words == 1 {
-                        "1 word".into()
-                    } else {
-                        format!("{} words", tab.words)
-                    };
-                    ui.label(label(count, 12.0, p.muted));
-                    ui.add_space(if narrow { 5.0 } else { 12.0 });
+                    // Reserve space for the view switch even with a wide
+                    // sidebar and a long word count.
+                    let gap = if narrow { 5.0 } else { 12.0 };
+                    let count =
+                        ui.painter()
+                            .layout_no_wrap(count, FontId::proportional(12.0), p.muted);
+                    if ui.available_width() >= count.size().x + gap + 36.0 {
+                        ui.label(count);
+                        ui.add_space(gap);
+                    }
                     if ui.available_width() < 72.0 {
                         let (glyph, title) = if tab.source {
                             (icon::BOOK_OPEN, "Live")

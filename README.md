@@ -54,7 +54,8 @@ Copying preserves the original Markdown.
   `---` on its own line to insert a divider.
 
 Select text and open **Text color and highlight** to change the foreground or
-background. Each column has a default option and nine colors. Text color uses
+background. Each column has a default option and nine colors. Choose **default**
+in one column to clear that style while keeping the other. Text color uses
 `<span style="color: green">text</span>`. Rusty Notes also reads Notion spans
 like `<span color="green">text</span>` and `<span color="yellow_bg">text</span>`.
 Only recognized formatting tags and colors are styled. The app never runs
@@ -76,7 +77,12 @@ scripts or fetches remote content.
 
 ### Tables and equations
 
-Use a pipe table with a header and a separator row. Colons indicate left,
+Click **Insert table** next to the image button, then click a grid square to
+choose the number of columns and rows. The first row holds the headings.
+Start typing to replace the first heading. In **Live**, press Tab to select
+the next cell or Shift+Tab to go back. Tab in the last cell adds a row.
+
+In **Source**, the table uses pipes and a separator row. Colons indicate left,
 center or right alignment. If the columns are too wide for the window, the
 editor keeps the separators and wraps the rows.
 

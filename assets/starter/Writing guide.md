@@ -30,6 +30,10 @@ two spaces. Click the arrow to fold the list.
 
 ## Compare values
 
+Click **Insert table** and choose a size on the grid. Type the first heading,
+then press Tab to move to the next cell. Shift+Tab goes back. Press Tab in
+the last cell to add a row.
+
 | Square side | Area |
 | :--- | ---: |
 | 2 | 4 |

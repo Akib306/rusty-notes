@@ -904,6 +904,42 @@ fn click(
 }
 
 #[test]
+fn typing_in_empty_table_cells_keeps_the_grid_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+    ws.create("Table", false).unwrap();
+    let tab = &mut ws.tabs[0];
+    let ctx = Context::default();
+    crate::ui::configure(&ctx);
+    let mut editor = Editor::default();
+    format_selection(
+        &ctx,
+        tab,
+        Format::Table {
+            columns: 3,
+            rows: 2,
+        },
+    );
+    for col in 0..3 {
+        let (shape, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        let edges = &editor.grids[0].boundaries;
+        let x = (edges[col] + edges[col + 1]) * 0.5;
+        let y = shape.galley.rows[2].rect().center().y;
+        click(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            shape.pos + egui::vec2(x, y),
+        );
+        let input = Event::Text((col + 1).to_string());
+        render(&ctx, &mut editor, tab, &ws.vault, vec![input]);
+        assert!(tab.draft_line.is_none());
+    }
+    assert_eq!(tab.note.text.lines().nth(2).unwrap(), "| 1 | 2 | 3 |");
+}
+
+#[test]
 fn folded_groups_follow_their_note_through_unrelated_edits_and_reparses() {
     let dir = tempfile::tempdir().unwrap();
     let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());

@@ -1,14 +1,39 @@
 //! Map pointer hits back to source offsets before applying editor actions.
 use super::{Editor, Link, Tab, byte_at, edit_selection};
 use crate::markdown;
-use eframe::egui::{self, Ui, text_edit::TextEditOutput};
+use eframe::egui::{
+    self, Ui,
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditOutput,
+};
 impl Editor {
     pub(super) fn pointer_action(
         &mut self,
         ui: &Ui,
-        output: TextEditOutput,
+        mut output: TextEditOutput,
         tab: &mut Tab,
     ) -> Option<Link> {
+        // Live hides padding. Keep clicks in that space inside the cell,
+        // with a space on each side when typing into an empty cell.
+        if output.response.clicked()
+            && !output.response.changed()
+            && let Some(range) = output.cursor_range.filter(|r| r.is_empty())
+        {
+            let text = &tab.note.text;
+            let byte = byte_at(text, range.primary.index.0);
+            if let Some(cell) = self.document.cell_content_at(text, byte) {
+                let target = byte.clamp(cell.start, cell.end);
+                if target != byte {
+                    let cursor = CCursor::new(text[..target].chars().count());
+                    output
+                        .state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(cursor)));
+                    output.state.clone().store(ui.ctx(), output.response.id);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         if output.response.hovered()
             && (!self.document.links.is_empty()
                 || !self.document.tasks.is_empty()

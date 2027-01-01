@@ -28,6 +28,9 @@ pub enum Action {
     Save,
     Source,
     Format(Format),
+    TableTab {
+        backwards: bool,
+    },
     InsertImage,
     DropFiles(Vec<PathBuf>),
     PasteImage(std::sync::Arc<egui::ColorImage>),
@@ -244,6 +247,11 @@ impl App {
                             editor::insert_image(ctx, tab, &markup);
                         }
                     }
+                    Action::TableTab { backwards } => {
+                        if let Some(tab) = ws.tabs.get_mut(ws.active) {
+                            self.editor.table_tab(ctx, tab, backwards);
+                        }
+                    }
                     Action::Format(format) => {
                         if let Some(tab) = ws.tabs.get_mut(ws.active) {
                             editor::format_selection(ctx, tab, format);
@@ -290,6 +298,16 @@ impl App {
         let editing = self.editor.focused(ctx);
         let ws = self.workspace.as_ref();
         let naming = self.dialog.is_some();
+        let table_tab = editing
+            && !naming
+            && ctx.input(|i| i.key_pressed(Key::Tab))
+            && ws
+                .and_then(Workspace::current)
+                .is_some_and(|tab| self.editor.in_table(ctx, tab));
+        if table_tab {
+            // egui has already scheduled a widget focus change for Tab.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         ctx.input_mut(|input| {
             for (index, event) in input.events.iter().enumerate() {
                 let egui::Event::Key {
@@ -319,7 +337,14 @@ impl App {
                     self.pending_input = input.events.split_off(index + 1);
                     return None;
                 }
-                let action = if *key == Key::F2
+                let action = if table_tab
+                    && *key == Key::Tab
+                    && (modifiers.is_none() || modifiers.shift_only())
+                {
+                    Action::TableTab {
+                        backwards: modifiers.shift,
+                    }
+                } else if *key == Key::F2
                     && modifiers.is_none()
                     && ws.and_then(Workspace::current).is_some()
                 {
@@ -802,6 +827,241 @@ mod tests {
         }
     }
 
+    fn select_word(
+        app: &mut App,
+        ctx: &Context,
+        output: &egui::FullOutput,
+        needle: &str,
+        reverse: bool,
+    ) {
+        let shape = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(needle) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let point = |i| {
+            shape.pos
+                + shape
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(i))
+                    .center()
+                    .to_vec2()
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let index = shape
+            .galley
+            .text()
+            .split_once(needle)
+            .unwrap()
+            .0
+            .chars()
+            .count();
+        let start = point(index) + vec2(1., 0.);
+        let end = point(index + needle.chars().count()) - vec2(1., 0.);
+        let (start, end) = if reverse { (end, start) } else { (start, end) };
+        frame(
+            app,
+            ctx,
+            vec![Event::PointerMoved(start), pointer(start, true)],
+        );
+        frame(app, ctx, vec![Event::PointerMoved(end)]);
+        frame(app, ctx, vec![pointer(end, false)]);
+    }
+
+    fn choose_color(app: &mut App, ctx: &Context, name: &str, highlight: bool) {
+        let out = frame(app, ctx, vec![]);
+        click(
+            app,
+            ctx,
+            label_position(&out, egui_phosphor::regular::TEXT_A_UNDERLINE),
+            egui::PointerButton::Primary,
+        );
+        frame(app, ctx, vec![]);
+        let menu = frame(app, ctx, vec![]);
+        let pos = menu
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .nth(usize::from(highlight))
+            .unwrap();
+        click(app, ctx, pos, egui::PointerButton::Primary);
+    }
+
+    #[test]
+    fn table_picker_keeps_the_note_and_selects_the_first_heading_in_both_views() {
+        use egui_phosphor::regular as icon;
+        for source in [false, true] {
+            let (dir, ctx, mut app) = open_editor("🌲 sample text\nnext");
+            if source {
+                app.action(&ctx, Action::Source).unwrap();
+            }
+            let out = frame(&mut app, &ctx, vec![]);
+            select_word(&mut app, &ctx, &out, "sample", false);
+            click(
+                &mut app,
+                &ctx,
+                label_position(&out, icon::TABLE),
+                egui::PointerButton::Primary,
+            );
+            frame(&mut app, &ctx, vec![]);
+            let menu = frame(&mut app, &ctx, vec![]);
+            let cell = menu
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.size() == vec2(24., 20.) => {
+                        Some(r.rect.center())
+                    }
+                    _ => None,
+                })
+                .nth(13)
+                .unwrap();
+            let hover = frame(&mut app, &ctx, vec![Event::PointerMoved(cell)]);
+            label_position(&hover, "2 columns × 3 rows");
+            click(&mut app, &ctx, cell, egui::PointerButton::Primary);
+            assert_eq!(
+                copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+                Some("Column 1")
+            );
+            let typed = frame(&mut app, &ctx, vec![Event::Text("Name".into())]);
+            if !source {
+                assert!(typed.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text().replace('\u{2060}', "").contains("│Name│Column 2│"))));
+            }
+            frame(&mut app, &ctx, vec![press(Key::S, Modifiers::COMMAND)]);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("One.md")).unwrap(),
+                "🌲 sample text\n\n| Name | Column 2 |\n| --- | --- |\n|  |  |\n|  |  |\n\nnext"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_table_insertion_keeps_recent_typing() {
+        let (_dir, ctx, mut app) = open_editor("");
+        frame(&mut app, &ctx, vec![Event::Text("Notes".into())]);
+        app.action(
+            &ctx,
+            Action::Format(Format::Table {
+                columns: 2,
+                rows: 2,
+            }),
+        )
+        .unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![press(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().current().unwrap().note.text,
+            "Notes"
+        );
+    }
+
+    #[test]
+    fn table_tab_navigates_the_grid_and_extends_it_without_losing_fast_input() {
+        let (dir, ctx, mut app) =
+            open_editor("🌲\n\n| Item | Price |\n| --- | --- |\n|  |  |\n\nnext");
+        let out = frame(&mut app, &ctx, vec![]);
+        select_word(&mut app, &ctx, &out, "Item", false);
+        let tab = || press(Key::Tab, Modifiers::NONE);
+        frame(&mut app, &ctx, vec![tab()]);
+        assert_eq!(
+            copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+            Some("Price")
+        );
+        frame(&mut app, &ctx, vec![press(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(
+            copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+            Some("Item")
+        );
+        assert!(!app.workspace.as_ref().unwrap().current().unwrap().dirty());
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::Text("Product".into()),
+                tab(),
+                Event::Text("Cost".into()),
+                tab(),
+                Event::Text("🍎".into()),
+                tab(),
+                Event::Text("1".into()),
+                tab(),
+                Event::Text("Pear".into()),
+            ],
+        );
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(&mut app, &ctx, vec![press(Key::S, Modifiers::COMMAND)]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("One.md")).unwrap(),
+            "🌲\n\n| Product | Cost |\n| --- | --- |\n| 🍎 | 1 |\n| Pear |  |\n\nnext"
+        );
+    }
+
+    #[test]
+    fn color_and_highlight_follow_the_selection_independently() {
+        for source in [false, true] {
+            let (dir, ctx, mut app) = open_editor("🌿 before sample after");
+            if source {
+                app.action(&ctx, Action::Source).unwrap();
+            }
+            let out = frame(&mut app, &ctx, vec![]);
+            select_word(&mut app, &ctx, &out, "sample", true);
+            for (color, highlight, expected) in [
+                ("red", false, r#"<span style="color: red">sample</span>"#),
+                (
+                    "yellow",
+                    true,
+                    r#"<span style="color: red"><span color="yellow_bg">sample</span></span>"#,
+                ),
+                (
+                    "blue",
+                    false,
+                    r#"<span style="color: blue"><span color="yellow_bg">sample</span></span>"#,
+                ),
+                ("default", false, r#"<span color="yellow_bg">sample</span>"#),
+                ("default", true, "sample"),
+            ] {
+                choose_color(&mut app, &ctx, color, highlight);
+                frame(&mut app, &ctx, vec![press(Key::S, Modifiers::COMMAND)]);
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("One.md")).unwrap(),
+                    format!("🌿 before {expected} after")
+                );
+                assert_eq!(
+                    copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+                    Some("sample")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_across_a_rendered_color_replaces_its_tags() {
+        let (_dir, ctx, mut app) = open_editor(r#"before <span color="green">sample</span> after"#);
+        let out = frame(&mut app, &ctx, vec![]);
+        select_word(&mut app, &ctx, &out, "sample", false);
+        choose_color(&mut app, &ctx, "red", false);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().current().unwrap().note.text,
+            r#"before <span style="color: red">sample</span> after"#
+        );
+    }
+
     #[test]
     fn toolbar_and_popup_apply_to_the_drag_selection() {
         use egui_phosphor::regular as icon;
@@ -816,37 +1076,7 @@ mod tests {
         ] {
             let (dir, ctx, mut app) = open_editor("sample text");
             let out = frame(&mut app, &ctx, vec![]);
-            let shape = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == "sample text" => Some(t),
-                    _ => None,
-                })
-                .unwrap();
-            let point = |i| {
-                shape.pos
-                    + shape
-                        .galley
-                        .pos_from_cursor(egui::text::CCursor::new(i))
-                        .center()
-                        .to_vec2()
-            };
-            let pointer = |pos, pressed| Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            let start = point(0) + vec2(1., 0.);
-            let end = point(6);
-            frame(
-                &mut app,
-                &ctx,
-                vec![Event::PointerMoved(start), pointer(start, true)],
-            );
-            frame(&mut app, &ctx, vec![Event::PointerMoved(end)]);
-            frame(&mut app, &ctx, vec![pointer(end, false)]);
+            select_word(&mut app, &ctx, &out, "sample", false);
             assert_eq!(
                 copied(&frame(&mut app, &ctx, vec![Event::Copy])),
                 Some("sample")
@@ -952,6 +1182,28 @@ mod tests {
                 "{label} × {count}: idle {:.2?}, edit {:.2?}",
                 idle[2], edits[2]
             );
+        }
+    }
+
+    #[test]
+    fn toolbar_keeps_table_color_and_view_controls_separate_at_minimum_width() {
+        use egui_phosphor::regular as icon;
+        let (_dir, ctx, mut app) = open_editor("text");
+        let tab = &mut app.workspace.as_mut().unwrap().tabs[0];
+        tab.words = 1_000_000;
+        // The smallest window with the sidebar at its widest setting.
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 490.))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| ui::toolbar(ui, Some(tab), false, &mut None));
+        output.textures_delta.clear();
+        let table = label_position(&output, icon::TABLE);
+        let color = label_position(&output, icon::TEXT_A_UNDERLINE);
+        let source = label_position(&output, icon::CODE_SIMPLE);
+        let save = label_position(&output, icon::CHECK_CIRCLE);
+        for pair in [table, color, source, save].windows(2) {
+            assert!(pair[1].x - pair[0].x >= 25.0, "{pair:?}");
         }
     }
 

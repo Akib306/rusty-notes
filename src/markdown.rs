@@ -9,11 +9,11 @@ mod notion;
 mod table;
 #[cfg(test)]
 mod tests_live;
-pub use inline::{color_span, preceding_color};
+pub use inline::color_span;
 #[cfg(target_os = "macos")]
 pub use links::is_web_url;
 pub use links::{Destination, Link};
-pub use table::Grid;
+pub use table::{Grid, TableStep};
 
 use std::ops::Range;
 

@@ -13,18 +13,21 @@ pub fn color_span(name: &str, highlight: bool) -> String {
     }
 }
 
-/// Formatting commands share the renderer's allowlist, including imported spans.
-pub fn preceding_color(before: &str, highlight: bool) -> Option<(&str, &'static str)> {
-    if !before.ends_with("\">") {
-        return None;
+impl Markdown {
+    /// Use the renderer's balanced, allowlisted tags. Two neighboring spans
+    /// can look like one wrapper if we only inspect the selection's edges.
+    pub fn color_spans(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (Range<usize>, &'static str, bool)> + Clone {
+        self.marks.iter().filter_map(|mark| {
+            let (index, highlight) = match mark.effect {
+                Effect::Background(i) => (i, true),
+                Effect::Color(i) => (i, false),
+                _ => return None,
+            };
+            Some((mark.range.clone(), COLOR_NAMES[index], highlight))
+        })
     }
-    let tag = &before[before.rfind('<')?..];
-    let index = match color_effect(tag)? {
-        Effect::Background(i) if highlight => i,
-        Effect::Color(i) if !highlight => i,
-        _ => return None,
-    };
-    Some((tag, COLOR_NAMES[index]))
 }
 
 fn color_effect(tag: &str) -> Option<Effect> {

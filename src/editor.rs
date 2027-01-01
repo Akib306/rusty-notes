@@ -18,7 +18,7 @@ use eframe::egui::{
 
 use crate::{
     images::Previews,
-    markdown::{Grid, Link, Markdown, byte_at},
+    markdown::{Grid, Link, Markdown, TableStep, byte_at},
     math::Equations,
     theme::colors,
     vault::Vault,
@@ -119,21 +119,30 @@ fn edit_selection(
 ) {
     let id = editor_id(tab.id);
     let mut state = state(ctx, tab);
-    let range = state
+    let old_cursor = state
         .cursor
         .char_range()
-        .unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(&tab.note.text)))
-        .as_sorted_char_range();
+        .unwrap_or_else(|| CCursorRange::one(CCursor::end_of_str(&tab.note.text)));
+    let range = old_cursor.as_sorted_char_range();
+    let before = tab.note.text.clone();
     let selection = edit(&mut tab.note.text, range.start.0..range.end.0);
-    state.cursor.set_char_range(Some(CCursorRange::two(
-        CCursor::new(selection.start),
-        CCursor::new(selection.end),
-    )));
+    let cursor = CCursorRange::two(CCursor::new(selection.start), CCursor::new(selection.end));
+    if tab.note.text != before {
+        // A toolbar command is a separate undo step even when issued in
+        // the middle of egui's time window for grouping keystrokes.
+        let mut history = state.undoer();
+        history.add_undo(&(old_cursor, before));
+        let after = (cursor, tab.note.text.clone());
+        history.feed_state(ctx.input(|i| i.time), &after);
+        history.add_undo(&after);
+        state.set_undoer(history);
+        tab.draft_line = None;
+        tab.rendered_line = None;
+        tab.changed();
+    }
+    state.cursor.set_char_range(Some(cursor));
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
-    tab.draft_line = None;
-    tab.rendered_line = None;
-    tab.changed();
 }
 
 /// Only a freshly typed opening fence is a shortcut. Parse the real source
@@ -234,6 +243,53 @@ impl Editor {
 
     pub fn has_fences(&self) -> bool {
         !self.document.blocks.is_empty()
+    }
+
+    pub fn in_table(&mut self, ctx: &Context, tab: &Tab) -> bool {
+        if tab.source || self.active != Some(editor_id(tab.id)) {
+            return false;
+        }
+        let Some(range) = state(ctx, tab).cursor.char_range() else {
+            return false;
+        };
+        self.parse(
+            &tab.note.text,
+            tab.draft_line,
+            ctx.global_style().visuals.dark_mode,
+            &tab.folded,
+        );
+        self.document
+            .in_table_cell(byte_at(&tab.note.text, range.primary.index.0))
+    }
+
+    pub fn table_tab(&self, ctx: &Context, tab: &mut Tab, backwards: bool) {
+        let mut state = state(ctx, tab);
+        let Some(range) = state.cursor.char_range() else {
+            return;
+        };
+        let chars = range.as_sorted_char_range();
+        let text = &mut tab.note.text;
+        let bytes = byte_at(text, chars.start.0)..byte_at(text, chars.end.0);
+        let Some(step) = self.document.table_step(text, bytes, backwards) else {
+            return;
+        };
+        let target = match step {
+            TableStep::Select(range) => range,
+            TableStep::AddRow { at, columns } => {
+                return edit_selection(ctx, tab, |text, _| {
+                    let cursor = text[..at].chars().count() + "\n| ".len();
+                    text.insert_str(at, &format!("\n{}", format::blank_row(columns)));
+                    cursor..cursor
+                });
+            }
+        };
+        let start = tab.note.text[..target.start].chars().count();
+        let end = start + tab.note.text[target].chars().count();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start),
+            CCursor::new(end),
+        )));
+        state.store(ctx, editor_id(tab.id));
     }
 
     pub fn show(&mut self, ui: &mut Ui, tab: &mut Tab, vault: &Vault) -> Option<Link> {
@@ -446,8 +502,12 @@ impl Editor {
                 (shortcuts::line_start(&tab.note.text, end), end)
             });
             tab.rendered_line = line.and_then(|(start, end)| {
-                (!source && start < end && (next.is_some() || tab.rendered_line == Some(start)))
-                    .then_some(start)
+                (!source
+                    && start < end
+                    && (next.is_some()
+                        || tab.rendered_line == Some(start)
+                        || self.document.in_table_cell(end)))
+                .then_some(start)
             });
             tab.draft_line = line.and_then(|(start, end)| {
                 (!source && start < end && tab.rendered_line != Some(start)).then_some(start)
