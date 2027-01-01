@@ -1,7 +1,7 @@
 //! Markdown offsets are byte ranges. egui cursors count Unicode scalar values.
 //! Every replacement keeps exactly one scalar per source scalar and all line breaks.
 mod blocks;
-mod callout;
+pub(crate) mod callout;
 mod inline;
 mod layout;
 mod links;
@@ -33,7 +33,17 @@ const HIDDEN: char = '\u{2060}';
 
 pub const TOGGLE_MARKER: &str = "> [!toggle] ";
 
+// Content and occurrence distinguish repeated groups without tying view
+// state to byte offsets that change whenever an earlier line is edited.
+pub type ToggleKey = (blake3::Hash, usize);
+
 pub fn byte_at(text: &str, character: usize) -> usize {
+    if character >= text.len() {
+        return text.len();
+    }
+    if text.as_bytes()[..character].is_ascii() {
+        return character;
+    }
     text.char_indices()
         .nth(character)
         .map_or(text.len(), |(i, _)| i)
@@ -306,6 +316,12 @@ impl Markdown {
             doc.mark(range, Effect::Decoded(value));
         }
         doc.order_equations();
+        let mut occurrences = std::collections::HashMap::new();
+        for toggle in &mut doc.toggles {
+            let count = occurrences.entry(toggle.key.0).or_insert(0);
+            toggle.key.1 = *count;
+            *count += 1;
+        }
         // Outer styles apply before inner styles, including nested colors.
         doc.marks
             .sort_by_key(|mark| (mark.range.start, std::cmp::Reverse(mark.range.end)));

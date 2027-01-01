@@ -19,6 +19,7 @@ linkify = "0.10"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rfd = "0.18"
+same-file = "1"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tempfile = "3"
 

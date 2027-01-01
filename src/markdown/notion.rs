@@ -400,8 +400,10 @@ fn display_math(text: &str, protected: &[Range<usize>]) -> Vec<Math> {
             for next in lines.by_ref() {
                 let next_start = offset;
                 offset += next.len();
-                if let Some(index) = next.trim_end().find("$$") {
-                    closing = Some((next_start + index, offset));
+                if let Some(close) =
+                    dollars(text.as_bytes(), next_start..offset).find(|run| run.len() == 2)
+                {
+                    closing = Some((close.start, close.end));
                     break;
                 }
             }

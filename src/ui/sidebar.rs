@@ -109,7 +109,8 @@ impl Rename {
     fn show(&mut self, ui: &mut Ui, rect: egui::Rect, action: &mut Option<Action>) -> bool {
         let p = colors(ui);
         let id = ui.make_persistent_id("rename file");
-        if std::mem::take(&mut self.focus) {
+        let focus = std::mem::take(&mut self.focus);
+        if focus {
             let mut state = egui::text_edit::TextEditState::default();
             state
                 .cursor
@@ -149,7 +150,7 @@ impl Rename {
             )
             .on_hover_text("Rename file  ↵");
         if confirm.clicked()
-            || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || ((focus || input.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
             *action = Some(Action::CommitRename);
             return true;
@@ -634,8 +635,14 @@ impl Sidebar {
                         }
                     });
                     ui.add_space(3.0);
+                    let id = ui.make_persistent_id("find note");
+                    let focus = std::mem::take(&mut self.focus);
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                     let search = ui.add(
                         TextEdit::singleline(&mut self.query)
+                            .id(id)
                             .hint_text("Find a note")
                             .prefix(symbol(icon::MAGNIFYING_GLASS, 16.0, p.muted))
                             .frame(
@@ -647,13 +654,12 @@ impl Sidebar {
                             )
                             .desired_width(f32::INFINITY),
                     );
-                    if std::mem::take(&mut self.focus) {
-                        search.request_focus();
-                    }
                     if search.changed() {
                         self.rebuild(ws);
                     }
-                    if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if (focus || search.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         *action = self.rows.iter().find_map(|row| row.item.open(ws));
                     }
                     if self.rename.is_none()

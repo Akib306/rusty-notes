@@ -145,6 +145,7 @@ pub struct Toggle {
     pub marker: usize,
     pub body: Range<usize>,
     pub collapsed: bool,
+    pub key: super::ToggleKey,
 }
 
 impl Markdown {
@@ -183,7 +184,7 @@ impl Markdown {
                         1
                     };
                     let marker = start + line.len() - content.len();
-                    self.toggle(marker..marker + width, pos..children_end);
+                    self.toggle(text, marker..marker + width, pos..children_end);
                     continue;
                 }
             }
@@ -195,21 +196,30 @@ impl Markdown {
         }
     }
 
-    fn toggle(&mut self, marker: Range<usize>, body: Range<usize>) {
+    fn toggle(&mut self, text: &str, marker: Range<usize>, body: Range<usize>) {
         let i = self.toggles.len();
         self.toggles.push(Toggle {
             marker: marker.start,
             body: body.clone(),
             collapsed: false,
+            key: (
+                blake3::hash(text[marker.start..body.end].trim_end().as_bytes()),
+                0,
+            ),
         });
         self.mark(marker, Effect::Disclosure(i));
         self.mark(body, Effect::Children(i));
     }
 
-    pub fn expand_at(&mut self, byte: usize) {
+    pub fn expand_at(
+        &mut self,
+        byte: usize,
+        folded: &mut std::collections::HashSet<super::ToggleKey>,
+    ) {
         for toggle in &mut self.toggles {
-            if toggle.body.contains(&byte) {
+            if toggle.collapsed && toggle.body.contains(&byte) {
                 toggle.collapsed = false;
+                folded.remove(&toggle.key);
             }
         }
     }

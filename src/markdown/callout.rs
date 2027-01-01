@@ -6,7 +6,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 
 use super::{Effect, Markdown};
 
-pub(super) fn prepare<'a>(source: &'a str, options: Options, doc: &mut Markdown) -> Cow<'a, str> {
+pub(crate) fn prepare<'a>(source: &'a str, options: Options, doc: &mut Markdown) -> Cow<'a, str> {
     if !source.contains("<aside>") && !source.contains("<callout>") {
         return Cow::Borrowed(source);
     }

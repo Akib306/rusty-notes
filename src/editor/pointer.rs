@@ -19,6 +19,11 @@ impl Editor {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 if output.response.clicked() {
                     toggle.collapsed = !toggle.collapsed;
+                    if toggle.collapsed {
+                        tab.folded.insert(toggle.key);
+                    } else {
+                        tab.folded.remove(&toggle.key);
+                    }
                     self.layout = None;
                     ui.ctx().request_repaint();
                 }

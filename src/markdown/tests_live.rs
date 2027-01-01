@@ -22,6 +22,18 @@ fn visible(source: &str) -> String {
 }
 
 #[test]
+fn closing_display_math_leaves_trailing_text_and_local_links_live() {
+    let text = "$$\nx^2\n$$ **after** [[Project.dev|note]] and $y$\n";
+    let doc = Markdown::parse(text, None, false);
+    assert_eq!(doc.equations.len(), 2);
+    assert_eq!(&text[doc.equations[0].range.clone()], "$$\nx^2\n$$");
+    assert_eq!(visible(text), "\nx^2\n after note and y\n");
+    assert_eq!(doc.links.len(), 1);
+    assert_eq!(doc.links[0].destination, Destination::Wiki);
+    assert_eq!(doc.links[0].target, "Project.dev");
+}
+
+#[test]
 fn balanced_underline_and_colors_compose_in_both_themes() {
     let text =
         r#"<u>**旅** <span color="pink">petal</span></u> <span color="yellow_bg">sun</span>"#;
@@ -285,7 +297,7 @@ fn adjacent_disclosures_do_not_consume_the_next_quote_or_each_other() {
         job.text.replace(HIDDEN, ""),
         "▶ one\n\n▼ two\n  second\n┃ ordinary\n┃ quote"
     );
-    doc.expand_at(source.find("first").unwrap());
+    doc.expand_at(source.find("first").unwrap(), &mut Default::default());
     assert!(!doc.toggles[0].collapsed);
 }
 

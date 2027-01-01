@@ -102,7 +102,11 @@ impl Markdown {
             self.mark(range.end - right..range.end, Effect::Syntax(range));
             return;
         }
-        let target = if let Some(url) = web_address(&dest_url, finder) {
+        // Dots are ordinary filename characters inside [[wiki links]].
+        // Only an explicit HTTP(S) scheme should send one to a browser.
+        let target = if (!wiki || is_web_url(&dest_url))
+            && let Some(url) = web_address(&dest_url, finder)
+        {
             Some((Destination::Web, url))
         } else if link_type == LinkType::Email
             || dest_url.starts_with(['/', '#'])

@@ -48,6 +48,8 @@ pub struct App {
     sidebar: ui::Sidebar,
     show_sidebar: bool,
     dialog: Option<ui::Dialog>,
+    pending_input: Vec<egui::Event>,
+    close_after_input: bool,
     error: Option<String>,
 }
 
@@ -63,12 +65,21 @@ impl App {
             sidebar: ui::Sidebar::default(),
             show_sidebar: true,
             dialog: None,
+            pending_input: Vec::new(),
+            close_after_input: false,
             error,
         }
     }
 
     fn action(&mut self, ctx: &Context, action: Action) -> io::Result<()> {
         self.error = None;
+        if matches!(
+            action,
+            Action::Find | Action::Prompt(_) | Action::StartRename(_)
+        ) {
+            self.editor.focus = false;
+            ctx.memory_mut(|m| m.stop_text_input());
+        }
         match action {
             Action::PickVault => {
                 if let Some(ws) = &mut self.workspace {
@@ -104,7 +115,14 @@ impl App {
                 self.sidebar.focus = true;
             }
             Action::Dismiss => {}
-            Action::Prompt(kind) => self.dialog = Some(ui::Dialog::new(kind)),
+            Action::Prompt(kind) => {
+                let target = self
+                    .workspace
+                    .as_ref()
+                    .and_then(Workspace::current)
+                    .map(|t| t.id);
+                self.dialog = Some(ui::Dialog::new(kind, target));
+            }
             _ => {
                 let Some(ws) = &mut self.workspace else {
                     return Ok(());
@@ -238,21 +256,28 @@ impl App {
         Ok(())
     }
 
-    fn submit(&mut self, ctx: &Context, kind: Prompt, name: &str) -> io::Result<()> {
+    fn submit(&mut self, ctx: &Context, dialog: &ui::Dialog) -> io::Result<()> {
         let Some(ws) = &mut self.workspace else {
             return Ok(());
         };
-        let previous = ws.current().map(|tab| tab.id);
+        let kind = dialog.kind;
+        if kind != Prompt::New
+            && (dialog.target.is_none() || ws.current().map(|tab| tab.id) != dialog.target)
+        {
+            return Err(io::Error::other(
+                "The original note is no longer selected. Cancel and reopen this dialog.",
+            ));
+        }
         match kind {
             Prompt::New | Prompt::SaveCopy => {
-                ws.create(name, kind == Prompt::SaveCopy)?;
+                ws.create(&dialog.name, kind == Prompt::SaveCopy)?;
                 self.sidebar.invalidate();
                 self.sidebar.reveal(ws);
             }
             Prompt::Reload => ws.reload()?,
         }
         if kind != Prompt::New
-            && let Some(tab_id) = previous
+            && let Some(tab_id) = dialog.target
         {
             editor::forget(ctx, tab_id);
         }
@@ -261,59 +286,89 @@ impl App {
         Ok(())
     }
 
-    fn shortcut(&self, ctx: &Context) -> Option<Action> {
-        if self.workspace.is_some()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O))
-        {
-            return Some(Action::PickFile);
-        }
-        let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
-        if pressed(Key::O) {
-            return Some(Action::PickVault);
-        }
-        let ws = self.workspace.as_ref()?;
-        if pressed(Key::N) {
-            return Some(Action::Prompt(Prompt::New));
-        }
-        if pressed(Key::P) {
-            return Some(Action::Find);
-        }
-        if pressed(Key::R) {
-            return Some(Action::Refresh);
-        }
-        ws.current()?;
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
-            return Some(Action::StartRename(None));
-        }
-        if pressed(Key::W) {
-            return Some(Action::Close(ws.active));
-        }
-        if pressed(Key::S) {
-            return Some(Action::Save);
-        }
-        if pressed(Key::E) {
-            return Some(Action::Source);
-        }
-        for (key, format) in [
-            (Key::B, Format::Bold),
-            (Key::I, Format::Italic),
-            (Key::U, Format::Underline),
-            (Key::K, Format::Link),
-        ] {
-            if pressed(key) {
-                return Some(Action::Format(format));
+    fn shortcut(&mut self, ctx: &Context) -> Option<Action> {
+        let editing = self.editor.focused(ctx);
+        let ws = self.workspace.as_ref();
+        let naming = self.dialog.is_some();
+        ctx.input_mut(|input| {
+            for (index, event) in input.events.iter().enumerate() {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                if *key == Key::Enter && !editing && !self.editor.focus {
+                    // A single-line field stops consuming events at Return.
+                    // Send subsequent typing to the newly selected note.
+                    self.pending_input = input.events.split_off(index + 1);
+                    return None;
+                }
+                if naming {
+                    continue;
+                }
+                if editing
+                    && matches!(key, Key::ArrowDown | Key::ArrowUp)
+                    && modifiers.is_none()
+                    && self.editor.has_fences()
+                {
+                    // Live may skip a hidden fence after this movement.
+                    self.pending_input = input.events.split_off(index + 1);
+                    return None;
+                }
+                let action = if *key == Key::F2
+                    && modifiers.is_none()
+                    && ws.and_then(Workspace::current).is_some()
+                {
+                    Action::StartRename(None)
+                } else if modifiers.matches_logically(Modifiers::COMMAND) {
+                    match key {
+                        Key::O if modifiers.shift && ws.is_some() => Action::PickFile,
+                        Key::O => Action::PickVault,
+                        Key::N if ws.is_some() => Action::Prompt(Prompt::New),
+                        Key::P if ws.is_some() => Action::Find,
+                        Key::R if ws.is_some() => Action::Refresh,
+                        _ if ws.and_then(Workspace::current).is_none() => continue,
+                        Key::W => Action::Close(ws.unwrap().active),
+                        Key::S => Action::Save,
+                        Key::E => Action::Source,
+                        Key::B if editing => Action::Format(Format::Bold),
+                        Key::I if editing => Action::Format(Format::Italic),
+                        Key::U if editing => Action::Format(Format::Underline),
+                        Key::K if editing => Action::Format(Format::Link),
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                };
+                // Widgets consume a whole pass of input at once. Let the old
+                // field process the prefix, then deliver the suffix in order
+                // after the command has installed its new focus/selection.
+                self.pending_input = input.events.split_off(index + 1);
+                input.events.pop();
+                return Some(action);
             }
-        }
-        None
+            None
+        })
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut action = if self.dialog.is_none() {
-            self.shortcut(&ctx)
-        } else {
-            None
-        };
+        let closing = std::mem::take(&mut self.close_after_input)
+            || ctx.input(|i| i.viewport().close_requested());
+        // The previous modal may still own this pass even after submission.
+        if self.editor.focus && ctx.memory(|m| m.top_modal_layer().is_some()) {
+            ctx.input_mut(|i| self.pending_input.append(&mut i.events));
+        } else if !self.pending_input.is_empty() {
+            ctx.input_mut(|i| {
+                self.pending_input.append(&mut i.events);
+                i.events = std::mem::take(&mut self.pending_input);
+            });
+        }
+        let mut action = self.shortcut(&ctx);
         if self.dialog.is_none() && action.is_none() {
             let focused = self.editor.focused(&ctx);
             action = ctx.input(|i| {
@@ -352,7 +407,7 @@ impl App {
             match dialog.show(&ctx) {
                 Some(true) => {
                     ctx.request_repaint();
-                    if let Err(error) = self.submit(&ctx, dialog.kind, &dialog.name) {
+                    if let Err(error) = self.submit(&ctx, &dialog) {
                         dialog.error = Some(error.to_string());
                         self.dialog = Some(dialog);
                     }
@@ -365,6 +420,32 @@ impl App {
                 self.error = Some(error.to_string());
             }
             ctx.request_repaint();
+        }
+        if !self.pending_input.is_empty() {
+            ctx.request_discard("Deliver input after shortcut");
+            ctx.request_repaint();
+        }
+
+        // egui only delivers the viewport event on the first pass. Wait for
+        // the final pass so a late key, paste or click is saved too.
+        if closing {
+            if ctx.will_discard() {
+                self.close_after_input = true;
+                return;
+            }
+            if !self.pending_input.is_empty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            if let Some(ws) = &mut self.workspace
+                && let Some(index) = ws.flush_on_close()
+            {
+                if self.dialog.is_none() {
+                    ws.active = index;
+                    self.sidebar.reveal(ws);
+                }
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -392,10 +473,9 @@ impl eframe::App for App {
             if let Some(delay) = ws.autosave(Instant::now()) {
                 ctx.request_repaint_after(delay);
             }
-            if ctx.input(|i| i.viewport().close_requested())
-                && let Err(error) = ws.save_all()
-            {
-                self.error = Some(error.to_string());
+            // Minimized windows can receive Close without any UI pass. Do
+            // not redirect input or an open confirmation to another tab.
+            if ctx.input(|i| i.viewport().close_requested()) && ws.flush_on_close().is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
@@ -481,6 +561,398 @@ mod tests {
                 egui::OutputCommand::CopyText(text) => Some(text.as_str()),
                 _ => None,
             })
+    }
+
+    fn open_editor(text: &str) -> (tempfile::TempDir, Context, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("One.md");
+        fs::write(&path, text).unwrap();
+        let ctx = Context::default();
+        ui::configure(&ctx);
+        let mut app = App::new(session::open(&path));
+        app.editor.focus = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        (dir, ctx, app)
+    }
+
+    fn close_requested(app: &mut App, ctx: &Context, events: Vec<Event>) -> bool {
+        use eframe::App as _;
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 490.))),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(input, |ui| {
+            app.logic(ui.ctx(), &mut frame);
+            app.ui(ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn final_edits_are_saved_or_cancel_window_close_in_both_views() {
+        for source in [false, true] {
+            for conflict in [false, true] {
+                let (dir, ctx, mut app) = open_editor("base");
+                let path = dir.path().join("One.md");
+                if source {
+                    app.action(&ctx, Action::Source).unwrap();
+                }
+                if conflict {
+                    fs::write(&path, "outside").unwrap();
+                }
+                assert_eq!(
+                    close_requested(&mut app, &ctx, vec![Event::Paste(" edit".into())]),
+                    conflict
+                );
+                let ws = app.workspace.as_ref().unwrap();
+                assert_eq!(ws.tabs[0].note.text, "base edit");
+                assert_eq!(ws.tabs[0].dirty(), conflict);
+                assert_eq!(ws.tabs[0].save_error.is_some(), conflict);
+                assert_eq!(
+                    fs::read_to_string(path).unwrap(),
+                    if conflict { "outside" } else { "base edit" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canceled_quit_does_not_retarget_a_recovery_dialog() {
+        for kind in [Prompt::Reload, Prompt::SaveCopy] {
+            let (dir, ctx, mut app) = open_editor("One");
+            let ws = app.workspace.as_mut().unwrap();
+            ws.create("Two", false).unwrap();
+            for (i, tab) in ws.tabs.iter_mut().enumerate() {
+                fs::write(dir.path().join(&tab.note.path), format!("disk {i}")).unwrap();
+                tab.note.text = format!("draft {i}");
+                tab.changed();
+            }
+            ws.autosave(Instant::now() + crate::workspace::AUTOSAVE);
+            app.action(&ctx, Action::Prompt(kind)).unwrap();
+            frame(&mut app, &ctx, vec![]);
+            assert!(close_requested(&mut app, &ctx, vec![]));
+            assert_eq!(app.workspace.as_ref().unwrap().active, 1);
+            if kind == Prompt::SaveCopy {
+                frame(&mut app, &ctx, vec![Event::Text("Recovered".into())]);
+            }
+            let out = frame(&mut app, &ctx, vec![]);
+            let button = if kind == Prompt::Reload {
+                "Reload"
+            } else {
+                "Save copy"
+            };
+            click(
+                &mut app,
+                &ctx,
+                label_position(&out, button),
+                egui::PointerButton::Primary,
+            );
+            assert!(app.dialog.is_none());
+            let ws = app.workspace.as_ref().unwrap();
+            assert!(ws.tabs[0].dirty());
+            assert_eq!(ws.tabs[0].note.text, "draft 0");
+            assert!(!ws.tabs[1].dirty());
+            if kind == Prompt::SaveCopy {
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("Recovered.md")).unwrap(),
+                    "draft 1"
+                );
+            } else {
+                assert_eq!(ws.tabs[1].note.text, "disk 1");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_down_and_typing_leave_the_last_fence_intact() {
+        let (_dir, ctx, mut app) = open_editor("```\ncode\n```");
+        frame(&mut app, &ctx, vec![press(Key::ArrowUp, Modifiers::NONE)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                press(Key::ArrowDown, Modifiers::NONE),
+                Event::Text("x".into()),
+            ],
+        );
+        assert_eq!(
+            app.workspace.as_ref().unwrap().tabs[0].note.text,
+            "```\ncode\n```\nx"
+        );
+    }
+
+    #[test]
+    fn close_after_a_batched_shortcut_cannot_drop_the_remaining_events() {
+        let (dir, ctx, mut app) = open_editor("start");
+        assert!(!close_requested(
+            &mut app,
+            &ctx,
+            vec![press(Key::S, Modifiers::COMMAND), Event::Text("!".into())]
+        ));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("One.md")).unwrap(),
+            "start!"
+        );
+    }
+
+    #[test]
+    fn a_whole_name_return_and_typing_can_arrive_together() {
+        for key in [Key::N, Key::P, Key::F2] {
+            let (dir, ctx, mut app) = open_editor("old");
+            if key == Key::P {
+                fs::write(dir.path().join("Two.md"), "found").unwrap();
+                app.action(&ctx, Action::Refresh).unwrap();
+            }
+            let modifiers = if key == Key::F2 {
+                Modifiers::NONE
+            } else {
+                Modifiers::COMMAND
+            };
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    press(key, modifiers),
+                    Event::Text("Two".into()),
+                    press(Key::Enter, Modifiers::NONE),
+                    Event::Text("!".into()),
+                ],
+            );
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            app.workspace.as_mut().unwrap().save_all().unwrap();
+            let expected = match key {
+                Key::N => "!",
+                Key::P => "found!",
+                _ => "old!",
+            };
+            assert_eq!(
+                fs::read_to_string(dir.path().join("Two.md")).unwrap(),
+                expected,
+                "{key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_typing_goes_to_the_field_focused_at_each_event() {
+        for key in [Key::N, Key::P, Key::F2] {
+            let (dir, ctx, mut app) = open_editor("old");
+            fs::write(dir.path().join("Fast find.md"), "match").unwrap();
+            app.action(&ctx, Action::Refresh).unwrap();
+            let modifiers = if key == Key::F2 {
+                Modifiers::NONE
+            } else {
+                Modifiers::COMMAND
+            };
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    Event::Text("!".into()),
+                    press(key, modifiers),
+                    Event::Text("Fast".into()),
+                ],
+            );
+            frame(&mut app, &ctx, vec![]);
+            for key in [Key::B, Key::I, Key::U, Key::K] {
+                frame(&mut app, &ctx, vec![press(key, Modifiers::COMMAND)]);
+            }
+            frame(
+                &mut app,
+                &ctx,
+                vec![Event::Text(
+                    if key == Key::P { " find" } else { " note" }.into(),
+                )],
+            );
+            frame(&mut app, &ctx, vec![press(Key::Enter, Modifiers::NONE)]);
+            let ws = app.workspace.as_mut().unwrap();
+            ws.save_all().unwrap();
+            let expected = if key == Key::F2 {
+                "Fast note.md"
+            } else {
+                "One.md"
+            };
+            assert_eq!(
+                fs::read_to_string(dir.path().join(expected)).unwrap(),
+                "old!",
+                "{key:?}"
+            );
+            if key == Key::P {
+                assert_eq!(ws.current().unwrap().note.text, "match");
+            } else {
+                assert_eq!(
+                    ws.current().unwrap().note.path.to_str(),
+                    Some("Fast note.md"),
+                    "{key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_and_popup_apply_to_the_drag_selection() {
+        use egui_phosphor::regular as icon;
+        for (button, expected) in [
+            (icon::TEXT_B, "**sample** text"),
+            (icon::TEXT_UNDERLINE, "<u>sample</u> text"),
+            (icon::CODE_BLOCK, "```\nsample\n```\n text"),
+            (
+                icon::TEXT_A_UNDERLINE,
+                "<span style=\"color: red\">sample</span> text",
+            ),
+        ] {
+            let (dir, ctx, mut app) = open_editor("sample text");
+            let out = frame(&mut app, &ctx, vec![]);
+            let shape = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "sample text" => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let point = |i| {
+                shape.pos
+                    + shape
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(i))
+                        .center()
+                        .to_vec2()
+            };
+            let pointer = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let start = point(0) + vec2(1., 0.);
+            let end = point(6);
+            frame(
+                &mut app,
+                &ctx,
+                vec![Event::PointerMoved(start), pointer(start, true)],
+            );
+            frame(&mut app, &ctx, vec![Event::PointerMoved(end)]);
+            frame(&mut app, &ctx, vec![pointer(end, false)]);
+            assert_eq!(
+                copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+                Some("sample")
+            );
+            click(
+                &mut app,
+                &ctx,
+                label_position(&out, button),
+                egui::PointerButton::Primary,
+            );
+            if button == icon::TEXT_A_UNDERLINE {
+                frame(&mut app, &ctx, vec![]);
+                let menu = frame(&mut app, &ctx, vec![]);
+                click(
+                    &mut app,
+                    &ctx,
+                    label_position(&menu, "red"),
+                    egui::PointerButton::Primary,
+                );
+            }
+            frame(&mut app, &ctx, vec![press(Key::S, Modifiers::COMMAND)]);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("One.md")).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn formatting_round_trips_right_to_left_and_mixed_text() {
+        for source in [false, true] {
+            for text in ["سلام", "אבג", "a سلام 🌍", "abc שלום def", "e\u{301} 🇨🇦"]
+            {
+                let (_dir, ctx, mut app) = open_editor(text);
+                if source {
+                    app.action(&ctx, Action::Source).unwrap();
+                    frame(&mut app, &ctx, vec![]);
+                }
+                for key in [Key::A, Key::B, Key::B] {
+                    let out = frame(&mut app, &ctx, vec![press(key, Modifiers::COMMAND)]);
+                    for shape in &out.shapes {
+                        if let egui::Shape::Text(t) = &shape.shape
+                            && t.galley.text().contains(text)
+                        {
+                            assert_eq!(
+                                t.galley.end().index.0,
+                                t.galley.text().chars().count(),
+                                "{text}"
+                            );
+                        }
+                    }
+                    frame(&mut app, &ctx, vec![]);
+                    if key == Key::A {
+                        assert_eq!(
+                            copied(&frame(&mut app, &ctx, vec![Event::Copy])),
+                            Some(text)
+                        );
+                    }
+                }
+                assert_eq!(app.workspace.as_ref().unwrap().tabs[0].note.text, text);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "large document benchmark"]
+    fn decoration_timings() {
+        for (label, unit, count) in [
+            (
+                "prose",
+                "This is an example of a line in a long file.\n\n",
+                46000,
+            ),
+            (
+                "tables",
+                "| Date | Notes |\n| --- | --- |\n| Day | Meeting |\n\n",
+                2000,
+            ),
+            ("rows", "| 1 | 2 |\n", 10000),
+            ("fences", "```\ncode\n```\n\n", 8000),
+            ("callouts", "<aside>\nhello\n</aside>\n\n", 8000),
+            ("rules", "---\n\n", 16000),
+        ] {
+            let mut text = unit.repeat(count);
+            if label == "rows" {
+                text.insert_str(0, "| a | b |\n|---|---|\n");
+            }
+            let (_dir, ctx, mut app) = open_editor(&text);
+            let mut idle = Vec::new();
+            let mut edits = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                frame(&mut app, &ctx, vec![]);
+                idle.push(start.elapsed());
+                let start = Instant::now();
+                frame(&mut app, &ctx, vec![Event::Text("x".into())]);
+                edits.push(start.elapsed());
+            }
+            assert_eq!(app.workspace.unwrap().tabs[0].note.text, text + "xxxxx");
+            idle.sort_unstable();
+            edits.sort_unstable();
+            eprintln!(
+                "{label} × {count}: idle {:.2?}, edit {:.2?}",
+                idle[2], edits[2]
+            );
+        }
     }
 
     #[test]
@@ -805,7 +1277,9 @@ mod tests {
         let ctx = Context::default();
         ui::configure(&ctx);
         let mut app = App::new(session::open(dir.path()));
-        app.submit(&ctx, Prompt::New, "Note").unwrap();
+        let mut dialog = ui::Dialog::new(Prompt::New, None);
+        dialog.name = "Note".into();
+        app.submit(&ctx, &dialog).unwrap();
         frame(&mut app, &ctx, vec![]);
         let image =
             Event::PasteImage(egui::ColorImage::filled([10, 10], egui::Color32::RED).into());

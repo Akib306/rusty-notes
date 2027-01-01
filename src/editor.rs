@@ -29,6 +29,50 @@ fn editor_id(tab_id: u64) -> Id {
     Id::unique(("note editor", tab_id))
 }
 
+// egui 0.38 counts the last cluster of a right-to-left run as extending
+// to the end of the run. It appends extra invisible continuation glyphs,
+// which move Select All and the caret past the source. Keep the shaped mesh
+// and remove only surplus, unpainted cursor slots within each affected line.
+fn layout_text(ui: &Ui, job: LayoutJob) -> Arc<egui::Galley> {
+    let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    if galley.text().is_ascii() || galley.end().index.0 <= galley.text().chars().count() {
+        return galley;
+    }
+    let job = galley.job.clone();
+    let rows = &mut Arc::make_mut(&mut galley).rows;
+    let mut first = 0;
+    for line in job.text.split('\n') {
+        let Some(rest) = rows.get_mut(first..) else {
+            break;
+        };
+        let count = rest
+            .iter()
+            .position(|r| r.ends_with_newline)
+            .map_or(rest.len(), |i| i + 1);
+        let paragraph = &mut rest[..count];
+        first += count;
+        let slots = paragraph.iter().map(|r| r.glyphs.len()).sum::<usize>();
+        let mut extra = slots.saturating_sub(line.chars().count());
+        for row in paragraph.iter_mut().rev() {
+            if extra == 0 {
+                break;
+            }
+            let glyphs = &mut Arc::make_mut(&mut row.row).glyphs;
+            glyphs.reverse();
+            glyphs.retain(|g| {
+                if extra > 0 && g.advance_width == 0.0 && g.uv_rect.is_nothing() {
+                    extra -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            glyphs.reverse();
+        }
+    }
+    galley
+}
+
 pub fn forget(ctx: &Context, tab_id: u64) {
     ctx.data_mut(|data| data.remove::<TextEditState>(editor_id(tab_id)));
 }
@@ -141,6 +185,7 @@ struct LiveLayout {
     width: f32,
     pixels_per_point: f32,
     job: Weak<LayoutJob>,
+    rows: paint::RowIndex,
 }
 
 impl Editor {
@@ -159,10 +204,19 @@ impl Editor {
         self.layout = None;
     }
 
-    fn parse(&mut self, text: &str, draft: Option<usize>, dark: bool) {
+    fn parse(
+        &mut self,
+        text: &str,
+        draft: Option<usize>,
+        dark: bool,
+        folded: &std::collections::HashSet<crate::markdown::ToggleKey>,
+    ) {
         let fingerprint = (blake3::hash(text.as_bytes()), draft, dark);
         if self.fingerprint != Some(fingerprint) {
             self.document = Markdown::parse(text, draft, dark);
+            for toggle in &mut self.document.toggles {
+                toggle.collapsed = folded.contains(&toggle.key);
+            }
             self.fingerprint = Some(fingerprint);
             self.layout = None;
         }
@@ -176,6 +230,10 @@ impl Editor {
     pub fn focused(&self, ctx: &Context) -> bool {
         self.active
             .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
+    pub fn has_fences(&self) -> bool {
+        !self.document.blocks.is_empty()
     }
 
     pub fn show(&mut self, ui: &mut Ui, tab: &mut Tab, vault: &Vault) -> Option<Link> {
@@ -206,7 +264,43 @@ impl Editor {
         let draft = tab.draft_line;
         let background = ui.painter().add(egui::Shape::Noop);
         if !source && caret.is_some() && self.fingerprint.is_none() && !tab.note.text.is_empty() {
-            self.parse(&tab.note.text, draft, ui.visuals().dark_mode);
+            self.parse(&tab.note.text, draft, ui.visuals().dark_mode, &tab.folded);
+        }
+        // Navigation alone must not dirty a file that ends at a closing
+        // fence. Materialize the line after it only on actual insertion.
+        if !source
+            && let Some(index) = caret
+            && self.document.blocks.last().is_some_and(|block| {
+                block.body.end < block.range.end && block.range.end == tab.note.text.len()
+            })
+            && !tab.note.text.ends_with('\n')
+            && index == tab.note.text.chars().count()
+        {
+            ui.input_mut(|input| {
+                for event in &mut input.events {
+                    match event {
+                        egui::Event::Text(s)
+                        | egui::Event::Paste(s)
+                        | egui::Event::Ime(egui::ImeEvent::Commit(s)) => {
+                            if !s.is_empty() && !s.starts_with('\n') {
+                                s.insert(0, '\n');
+                            }
+                            break;
+                        }
+                        egui::Event::Key {
+                            pressed: true,
+                            key:
+                                egui::Key::ArrowLeft
+                                | egui::Key::ArrowUp
+                                | egui::Key::Home
+                                | egui::Key::Backspace
+                                | egui::Key::Enter,
+                            ..
+                        } => break,
+                        _ => {}
+                    }
+                }
+            });
         }
         let indent = source
             || caret.is_some_and(|pos| {
@@ -230,9 +324,9 @@ impl Editor {
                     colors(ui).ink,
                     width,
                 );
-                return ui.fonts_mut(|fonts| fonts.layout_job(job));
+                return layout_text(ui, job);
             }
-            self.parse(text, draft, ui.visuals().dark_mode);
+            self.parse(text, draft, ui.visuals().dark_mode, &tab.folded);
             if self
                 .previews
                 .update(ui.ctx(), vault, &tab.note.path, &mut self.document.pictures)
@@ -255,12 +349,13 @@ impl Editor {
                         && layout.pixels_per_point == pixels_per_point
                 })
                 .and_then(|layout| layout.job.upgrade());
+            let reused = cached.is_some();
             let job = if let Some(job) = cached {
                 (*job).clone()
             } else {
                 let byte = caret.map(|index| byte_at(text, index));
                 if let Some(byte) = byte {
-                    self.document.expand_at(byte);
+                    self.document.expand_at(byte, &mut tab.folded);
                 }
                 let (job, grids) = self.document.live_layout(ui, text, byte, width);
                 self.grids = grids;
@@ -268,12 +363,18 @@ impl Editor {
             };
             // Keep only a weak reference to the styled job. egui still owns the
             // galleys and can rebuild them after changes to the font atlas or DPI.
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let galley = layout_text(ui, job);
+            let rows = if reused {
+                self.layout.take().unwrap().rows
+            } else {
+                paint::RowIndex::new(text, &galley, &self.document, &self.grids)
+            };
             self.layout = Some(LiveLayout {
                 caret,
                 width,
                 pixels_per_point,
                 job: Arc::downgrade(&galley.job),
+                rows,
             });
             galley
         };
@@ -290,7 +391,7 @@ impl Editor {
                 })
             })
             .flatten();
-        let output = TextEdit::multiline(&mut tab.note.text)
+        let mut output = TextEdit::multiline(&mut tab.note.text)
             .id(id)
             .lock_focus(indent)
             .font(FontId::proportional(17.0))
@@ -300,6 +401,16 @@ impl Editor {
             .hint_text("Start writing…")
             .layouter(&mut layouter)
             .show(ui);
+        // TextEdit collapses the selection when a toolbar button or popup
+        // takes focus. Retain the source range for the command on release.
+        if !output.response.has_focus()
+            && !output.response.changed()
+            && let Some(selection) = previous.filter(|r| !r.is_empty())
+            && output.state.cursor.char_range() != previous
+        {
+            output.state.cursor.set_char_range(Some(selection));
+            output.state.clone().store(ui.ctx(), id);
+        }
         paint::fit_caret(ui, &output, background, source);
         if output.response.changed() {
             if source {
@@ -381,10 +492,11 @@ impl Editor {
             if let Some(block) = self.document.blocks.iter().find(|block| {
                 block.body.end < block.range.end
                     && (block.body.end..=block.range.end).contains(&pos)
-            }) && let Some((fence, _)) = text[block.body.end..].split_once('\n')
-            {
+            }) {
                 let target = if down {
-                    block.body.end + fence.len() + 1
+                    text[block.body.end..]
+                        .find('\n')
+                        .map_or(text.len(), |i| block.body.end + i + 1)
                 } else {
                     block.body.end.saturating_sub(1)
                 };

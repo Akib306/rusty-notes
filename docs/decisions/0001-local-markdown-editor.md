@@ -32,10 +32,12 @@ network, account, background service or JavaScript runtime.
   Resolve saves, links and images for those files from their parent folders
   without indexing unrelated directories. Keep one editable buffer per file.
   Closing a note releases the buffer and its undo history.
-- Debounce writes. Check the previous on-disk content before saving, stage the
-  updated bytes in the same directory and replace the file atomically. Keep
-  unsaved text open on failure. The content check detects ordinary external
-  edits but cannot lock out another writer racing the final replacement.
+- Debounce writes. Coordinate saves and renames across Rusty Notes instances
+  with a nonblocking file lock. Stage bytes in the same directory and preserve
+  permissions and supported user metadata. Check the previous content hash and
+  verify that the path still points at the locked file immediately before
+  atomic replacement. Keep unsaved text open on failure. An external writer
+  that ignores advisory locks can still race the final replacement.
 
 ### Editing and rendering
 
@@ -75,7 +77,9 @@ visible rows in the sidebar. Parse the active note when its content changes,
 then reuse its source ranges while the cursor moves. The text widget keeps
 full snapshots for undo, so bound the history based on the size of the note
 when it opens. Very large single notes may require incremental parsing and
-viewport-based text layout later.
+viewport-based text layout later. Live indexes the start of each wrapped row
+when it lays out decorated documents. It uses that index to skip offscreen
+code blocks, callouts, dividers and table lines during painting.
 
 ### Renderer experiment
 

@@ -431,15 +431,17 @@ pub fn document(
 
 pub struct Dialog {
     pub kind: Prompt,
+    pub target: Option<u64>,
     pub name: String,
     pub error: Option<String>,
     focus: bool,
 }
 
 impl Dialog {
-    pub fn new(kind: Prompt) -> Self {
+    pub fn new(kind: Prompt, target: Option<u64>) -> Self {
         Self {
             kind,
+            target,
             name: String::new(),
             error: None,
             focus: true,
@@ -467,8 +469,14 @@ impl Dialog {
                 if self.kind == Prompt::Reload {
                     ui.label("This discards unsaved edits and reopens the file from disk.");
                 } else {
+                    let id = ui.make_persistent_id("note name");
+                    let focus = std::mem::take(&mut self.focus);
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                     let input = ui.add(
                         TextEdit::singleline(&mut self.name)
+                            .id(id)
                             .hint_text("File name")
                             .desired_width(f32::INFINITY)
                             .frame(
@@ -479,11 +487,14 @@ impl Dialog {
                                     .corner_radius(6),
                             ),
                     );
-                    if std::mem::take(&mut self.focus) {
-                        input.request_focus();
-                    }
-                    if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if (focus || input.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         answer = Some(true);
+                    } else if focus {
+                        // A modal's initial sizing pass can surrender focus
+                        // after processing the first batch of input.
+                        input.request_focus();
                     }
                     ui.label(label(
                         "Use a slash for folders, like Projects/Ideas.",

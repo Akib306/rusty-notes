@@ -1,6 +1,60 @@
 //! Draw decorations against TextEdit's final galley and clip to the viewport.
 use super::{Editor, Tab, byte_at, colors, edit_selection};
 use eframe::egui::{self, Ui, text::CCursor, text_edit::TextEditOutput};
+use std::ops::Range;
+
+// Galley::pos_from_cursor scans every preceding row. Index the final,
+// wrapped rows once per layout using Live's one scalar per source scalar.
+#[derive(Default)]
+pub(super) struct RowIndex(Vec<usize>);
+
+impl RowIndex {
+    pub fn new(
+        text: &str,
+        galley: &egui::Galley,
+        doc: &super::Markdown,
+        grids: &[super::Grid],
+    ) -> Self {
+        if doc.blocks.is_empty()
+            && doc.rules.is_empty()
+            && doc.callouts.is_empty()
+            && grids.is_empty()
+        {
+            return Self::default();
+        }
+        let mut starts = Vec::with_capacity(galley.rows.len());
+        let ascii = text.is_ascii();
+        let mut offset = 0;
+        for row in &galley.rows {
+            starts.push(offset);
+            let count = row.char_count_including_newline().0;
+            offset += if ascii {
+                count
+            } else {
+                byte_at(&text[offset..], count)
+            };
+        }
+        Self(starts)
+    }
+
+    fn row(&self, byte: usize) -> usize {
+        self.0
+            .partition_point(|&start| start <= byte)
+            .saturating_sub(1)
+    }
+
+    fn visible(&self, ui: &Ui, output: &TextEditOutput) -> Range<usize> {
+        let rows = &output.galley.rows;
+        let clip = ui
+            .clip_rect()
+            .expand(5.0)
+            .translate(-output.galley_pos.to_vec2());
+        let first = rows.partition_point(|r| r.max_y() < clip.top());
+        let end = rows.partition_point(|r| r.min_y() <= clip.bottom());
+        let byte = |i| self.0.get(i).copied().unwrap_or(usize::MAX);
+        byte(first)..byte(end)
+    }
+}
 
 /// TextEdit's caret extends beyond the whole layout row, including heading
 /// leading and image space. Keep its native timing, clipping and IME behavior
@@ -60,11 +114,16 @@ impl Editor {
         caret: Option<usize>,
         background: egui::layers::ShapeIdx,
     ) {
-        let (mut offset, mut index) = (0, 0);
-        for &start in &self.document.rules {
-            index += tab.note.text[offset..start].chars().count();
-            offset = start;
-            let row = output.galley.pos_from_cursor(CCursor::new(index));
+        let Some(layout) = &self.layout else { return };
+        let index = &layout.rows;
+        let visible = index.visible(ui, output);
+        let rules = &self.document.rules;
+        let first = rules.partition_point(|&start| start < visible.start);
+        for &start in rules[first..]
+            .iter()
+            .take_while(|&&start| start < visible.end)
+        {
+            let row = output.galley.rows[index.row(start)].rect();
             if row.height() == 0.0 {
                 continue;
             }
@@ -93,25 +152,31 @@ impl Editor {
             }
         }
         self.paint_equations(ui, output, &tab.note.text, caret);
-        let mut shapes = self.callouts(ui, output, &tab.note.text);
-        self.paint_tables(ui, output, &tab.note.text, &mut shapes);
-        shapes.extend(self.code_blocks(ui, output, tab));
+        let mut shapes = self.callouts(ui, output, index, &visible);
+        self.paint_tables(ui, output, index, &visible, &mut shapes);
+        shapes.extend(self.code_blocks(ui, output, tab, index, &visible));
         ui.painter().set(background, egui::Shape::Vec(shapes));
     }
     fn paint_tables(
         &self,
         ui: &Ui,
         output: &TextEditOutput,
-        text: &str,
+        index: &RowIndex,
+        visible: &Range<usize>,
         shapes: &mut Vec<egui::Shape>,
     ) {
         let p = colors(ui);
         let stroke = egui::Stroke::new(1.0, p.border);
-        let (mut offset, mut index) = (0, 0);
-        for grid in &self.grids {
-            index += text[offset..grid.start].chars().count();
-            offset = grid.start;
-            let first = output.galley.layout_from_cursor(CCursor::new(index)).row;
+        // Include the table that may straddle the top of the viewport.
+        let start = self
+            .grids
+            .partition_point(|g| g.start < visible.start)
+            .saturating_sub(1);
+        for grid in self.grids[start..]
+            .iter()
+            .take_while(|g| g.start < visible.end)
+        {
+            let first = index.row(grid.start);
             // The Markdown delimiter row follows the header.
             let Some(rows) = output.galley.rows.get(first..=first + grid.rows) else {
                 continue;
@@ -137,20 +202,34 @@ impl Editor {
                 shapes.push(egui::Shape::vline(x + dx, top..=bottom, stroke));
             }
             shapes.push(egui::Shape::hline(left..=right, top, stroke));
-            for row in &rows[1..] {
+            let clip = ui.clip_rect().expand(1.0);
+            let start = rows.partition_point(|r| y + r.max_y() < clip.top()).max(1);
+            for row in rows[start..]
+                .iter()
+                .take_while(|r| y + r.max_y() <= clip.bottom())
+            {
                 shapes.push(egui::Shape::hline(left..=right, y + row.max_y(), stroke));
             }
         }
     }
 
-    fn callouts(&self, ui: &Ui, output: &TextEditOutput, text: &str) -> Vec<egui::Shape> {
+    fn callouts(
+        &self,
+        ui: &Ui,
+        output: &TextEditOutput,
+        index: &RowIndex,
+        visible: &Range<usize>,
+    ) -> Vec<egui::Shape> {
         let mut shapes = Vec::new();
         let p = colors(ui);
-        for body in &self.document.callouts {
-            let first = text[..body.start].chars().count();
-            let last = first + text[body.clone()].chars().count() - 1;
-            let top = output.galley.pos_from_cursor(CCursor::new(first)).top();
-            let bottom = output.galley.pos_from_cursor(CCursor::new(last)).bottom();
+        let bodies = &self.document.callouts;
+        let start = bodies.partition_point(|body| body.end <= visible.start);
+        for body in bodies[start..]
+            .iter()
+            .take_while(|body| body.start < visible.end)
+        {
+            let top = output.galley.rows[index.row(body.start)].min_y();
+            let bottom = output.galley.rows[index.row(body.end - 1)].max_y();
             let rect = egui::Rect::from_min_max(
                 egui::pos2(output.galley_pos.x - 14.0, output.galley_pos.y + top - 4.0),
                 egui::pos2(
@@ -198,22 +277,27 @@ impl Editor {
         }
     }
 
-    fn code_blocks(&self, ui: &mut Ui, output: &TextEditOutput, tab: &mut Tab) -> Vec<egui::Shape> {
+    fn code_blocks(
+        &self,
+        ui: &mut Ui,
+        output: &TextEditOutput,
+        tab: &mut Tab,
+        index: &RowIndex,
+        visible: &Range<usize>,
+    ) -> Vec<egui::Shape> {
         use egui::{Button, Rect, RichText, Shape, pos2, vec2};
         let text = &tab.note.text;
         let mut change = None;
         let p = colors(ui);
         let mut shapes = Vec::new();
-        let mut offset = 0;
-        let mut index = 0;
-        for block in &self.document.blocks {
-            index += text[offset..block.range.start].chars().count();
-            let first = output.galley.pos_from_cursor(CCursor::new(index));
-            index += text[block.range.clone()].chars().count();
-            offset = block.range.end;
-            let last = output
-                .galley
-                .pos_from_cursor(CCursor::new(index.saturating_sub(1)));
+        let blocks = &self.document.blocks;
+        let start = blocks.partition_point(|b| b.range.end <= visible.start);
+        for block in blocks[start..]
+            .iter()
+            .take_while(|b| b.range.start < visible.end)
+        {
+            let first = output.galley.rows[index.row(block.range.start)].rect();
+            let last = output.galley.rows[index.row(block.range.end - 1)].rect();
             if first.height() == 0.0 {
                 continue;
             }

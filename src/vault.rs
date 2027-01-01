@@ -6,6 +6,7 @@ use std::{
 };
 
 use percent_encoding::percent_decode_str;
+use same_file::Handle;
 use tempfile::NamedTempFile;
 
 pub struct Vault {
@@ -45,12 +46,12 @@ impl Note {
         }
     }
 
-    fn bytes(&self) -> std::borrow::Cow<'_, str> {
+    pub fn encode<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         use std::borrow::Cow;
         let mut data = if self.crlf {
-            Cow::Owned(self.text.replace('\n', "\r\n"))
+            Cow::Owned(text.replace('\n', "\r\n"))
         } else {
-            Cow::Borrowed(self.text.as_str())
+            Cow::Borrowed(text)
         };
         if self.bom {
             data.to_mut().insert(0, '\u{feff}');
@@ -58,7 +59,7 @@ impl Note {
         data
     }
 
-    fn check_original(&self, mut file: File) -> io::Result<()> {
+    fn check_original(&self, mut file: &File) -> io::Result<()> {
         let mut hash = blake3::Hasher::new();
         io::copy(&mut file, &mut hash)?;
         if hash.finalize() != self.original {
@@ -68,6 +69,66 @@ impl Note {
         }
         Ok(())
     }
+}
+
+// Lock the file itself across the final content check and replacement. A
+// different writer may have replaced it between open and lock acquisition,
+// so also verify that the locked handle still names the current file.
+fn lock_file(path: &Path) -> io::Result<Handle> {
+    let file = File::open(path)?;
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Another writer is saving this note. Retry or save a copy.",
+        ),
+        fs::TryLockError::Error(error) => error,
+    })?;
+    Handle::from_file(file)
+}
+
+fn check_current(path: &Path, locked: &Handle, note: Option<&Note>) -> io::Result<()> {
+    if let Some(note) = note {
+        note.check_original(locked.as_file())?;
+    }
+    check_entry(path, false)?;
+    if Handle::from_path(path)? != *locked {
+        return Err(io::Error::other(
+            "The file was replaced on disk. Save a copy or reload the disk version.",
+        ));
+    }
+    Ok(())
+}
+
+// Atomic replacement creates a new inode. Transfer user metadata before
+// publishing it, without trying to set system-managed filesystem attributes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_metadata(source: &File, dest: &File) -> io::Result<()> {
+    use rustix::fs::{
+        XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr,
+    };
+    let size = match flistxattr_query(source) {
+        Ok(0) | Err(rustix::io::Errno::NOTSUP) => return Ok(()),
+        result => result?,
+    };
+    let mut names = vec![0; size];
+    let len = flistxattr(source, names.as_mut_slice())?;
+    for name in names[..len].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        #[cfg(target_os = "macos")]
+        if name.starts_with(b"com.apple.")
+            && !name.starts_with(b"com.apple.metadata:")
+            && !matches!(name, b"com.apple.FinderInfo" | b"com.apple.quarantine")
+        {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if !name.starts_with(b"user.") {
+            continue;
+        }
+        let mut value = vec![0; fgetxattr_query(source, name)?];
+        let len = fgetxattr(source, name, value.as_mut_slice())?;
+        fsetxattr(dest, name, &value[..len], XattrFlags::empty())?;
+    }
+    Ok(())
 }
 
 pub fn is_markdown(path: &Path) -> bool {
@@ -110,6 +171,20 @@ pub fn renamed_path(path: &Path, name: &str) -> io::Result<PathBuf> {
         );
     }
     Ok(next)
+}
+
+pub fn new_path(name: &str) -> io::Result<PathBuf> {
+    let name = name.trim();
+    if !name.split('/').all(valid_name) {
+        return Err(invalid(
+            "Use a name like Ideas or Projects/Ideas without special characters.",
+        ));
+    }
+    let mut path = PathBuf::from(name);
+    if !is_markdown(&path) {
+        path.add_extension("md");
+    }
+    Ok(path)
 }
 
 // A separate existence check followed by fs::rename can overwrite a file
@@ -228,21 +303,39 @@ impl Vault {
     }
 
     pub fn create(&mut self, name: &str, content: Option<&str>) -> io::Result<Note> {
-        let name = name.trim();
-        if !name.split('/').all(valid_name) {
-            return Err(invalid(
-                "Use a name like Ideas or Projects/Ideas without special characters.",
+        self.create_with(new_path(name)?, |_, _| {
+            Ok(content.unwrap_or_default().to_owned())
+        })
+    }
+
+    pub fn create_with(
+        &mut self,
+        path: PathBuf,
+        content: impl FnOnce(&Vault, &Path) -> io::Result<String>,
+    ) -> io::Result<Note> {
+        let absolute = self.checked_path(&path, true)?;
+        // Reject collisions before importing any attachments. The final
+        // no-clobber persist still protects against concurrent creation.
+        if absolute.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "A file with that name already exists.",
             ));
         }
-        let mut path = PathBuf::from(name);
-        if !is_markdown(&path) {
-            path.add_extension("md");
-        }
-        let absolute = self.checked_path(&path, true)?;
-        let mut file = File::create_new(absolute)?;
-        let raw = content.unwrap_or_default().to_owned();
+        let folder = absolute.parent().unwrap();
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(folder)?
+        };
+        #[cfg(not(unix))]
+        let mut file = NamedTempFile::new_in(folder)?;
+        let raw = content(self, &path)?;
         file.write_all(raw.as_bytes())?;
-        file.sync_all()?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(absolute).map_err(|e| e.error)?;
         if let Err(index) = self.files.binary_search(&path) {
             self.files.insert(index, path.clone());
         }
@@ -255,9 +348,8 @@ impl Vault {
         }
         let source = self.checked_path(from, false)?;
         let destination = self.checked_path(to, true)?;
-        if let Some(note) = open {
-            note.check_original(File::open(&source)?)?;
-        }
+        let locked = lock_file(&source)?;
+        check_current(&source, &locked, open)?;
         rename_new(&source, &destination).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 invalid("A file with that name already exists. Choose another name.")
@@ -276,21 +368,22 @@ impl Vault {
 
     pub fn save(&self, note: &mut Note) -> io::Result<()> {
         let absolute = self.checked_path(&note.path, false)?;
-        let original = File::open(&absolute)?;
-        let permissions = original.metadata()?.permissions();
+        let original = lock_file(&absolute)?;
+        let permissions = original.as_file().metadata()?.permissions();
         if permissions.readonly() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "This file is read-only.",
             ));
         }
-        note.check_original(original)?;
-
-        let data = note.bytes();
+        let data = note.encode(&note.text);
         let mut temp = NamedTempFile::new_in(absolute.parent().expect("validated file path"))?;
         temp.write_all(data.as_bytes())?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        copy_metadata(original.as_file(), temp.as_file())?;
         temp.as_file().set_permissions(permissions)?;
         temp.as_file().sync_all()?;
+        check_current(&absolute, &original, Some(note))?;
         temp.persist(absolute)?;
         note.original = blake3::hash(data.as_bytes());
         Ok(())
@@ -338,7 +431,7 @@ impl Vault {
         }
     }
 
-    pub fn image_file(&self, source: &Path, target: &str, wiki: bool) -> io::Result<File> {
+    pub fn image_path(&self, source: &Path, target: &str, wiki: bool) -> io::Result<PathBuf> {
         let path = Self::relative_target(source, target, wiki)?;
         let ext = path
             .extension()
@@ -353,11 +446,24 @@ impl Vault {
             }
             other => other?,
         };
-        File::open(absolute)
+        Ok(absolute)
+    }
+
+    pub fn image_file(&self, source: &Path, target: &str, wiki: bool) -> io::Result<File> {
+        File::open(self.image_path(source, target, wiki)?)
     }
 
     pub fn attach(&self, note: &Path, bytes: &[u8], extension: &str) -> io::Result<String> {
         self.checked_path(note, false)?;
+        self.store_attachment(note, bytes, extension)
+    }
+
+    pub fn store_attachment(
+        &self,
+        note: &Path,
+        bytes: &[u8],
+        extension: &str,
+    ) -> io::Result<String> {
         let digest = blake3::hash(bytes).to_hex();
         let link = format!("Attachments/{}.{}", &digest[..20], extension);
         let path = note.parent().unwrap_or(Path::new("")).join(&link);
@@ -491,6 +597,70 @@ mod tests {
         assert!(vault.save(&mut note).is_err());
         assert!(!path.exists());
         assert_eq!(note.text, "draft");
+    }
+
+    #[test]
+    fn simultaneous_saves_never_both_replace_the_same_revision() {
+        use std::sync::Barrier;
+        let root = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(root.path()).unwrap();
+        let path = vault.create("Shared", Some("base")).unwrap().path;
+        let barrier = Barrier::new(2);
+        let save = |draft: &str| {
+            let other = Vault::open(root.path()).unwrap();
+            let mut note = other.read(&path).unwrap();
+            note.text = draft.repeat(100_000);
+            barrier.wait();
+            (other.save(&mut note), note.text)
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let writer = s.spawn(|| save("a"));
+            let second = save("b");
+            (writer.join().unwrap(), second)
+        });
+        assert_ne!(a.0.is_ok(), b.0.is_ok());
+        assert_eq!(
+            vault.read(&path).unwrap().text,
+            if a.0.is_ok() { a.1 } else { b.1 }
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_lock_on_a_replaced_file_does_not_authorize_overwriting_its_successor() {
+        let root = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(root.path()).unwrap();
+        let mut note = vault.create("Shared", Some("base")).unwrap();
+        let path = root.path().join(&note.path);
+        let old = Handle::from_path(path.clone()).unwrap();
+        note.text = "first save".into();
+        vault.save(&mut note).unwrap();
+        assert!(check_current(&path, &old, None).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn atomic_save_preserves_user_metadata() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        let root = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(root.path()).unwrap();
+        let mut note = vault.create("Tagged", None).unwrap();
+        let path = root.path().join(&note.path);
+        let attr = if cfg!(target_os = "macos") {
+            "com.apple.metadata:_kMDItemUserTags"
+        } else {
+            "user.tags"
+        };
+        let value = b"bplist00\0\x01\xff";
+        match setxattr(&path, attr, value, XattrFlags::empty()) {
+            Err(rustix::io::Errno::NOTSUP) => return,
+            result => result.unwrap(),
+        }
+        note.text.push_str("edited");
+        vault.save(&mut note).unwrap();
+        let mut bytes = [0; 128];
+        let len = getxattr(&path, attr, &mut bytes[..]).unwrap();
+        assert_eq!(&bytes[..len], value);
     }
 
     #[test]

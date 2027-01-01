@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::vault::{Note, Vault, is_markdown, renamed_path};
+use crate::vault::{Note, Vault, is_markdown, new_path, renamed_path};
 
 pub const AUTOSAVE: Duration = Duration::from_millis(650);
 
@@ -22,6 +22,7 @@ pub struct Tab {
     pub draft_line: Option<usize>,
     /// Keep the current line rendered after a typing shortcut takes effect.
     pub rendered_line: Option<usize>,
+    pub folded: std::collections::HashSet<crate::markdown::ToggleKey>,
     pub save_error: Option<String>,
     pub words: usize,
     edited: Option<Instant>,
@@ -38,6 +39,7 @@ impl Tab {
             source: false,
             draft_line: None,
             rendered_line: None,
+            folded: Default::default(),
             save_error: None,
             edited: None,
         }
@@ -170,8 +172,18 @@ impl Workspace {
     }
 
     pub fn create(&mut self, name: &str, copy: bool) -> io::Result<()> {
-        let content = copy.then(|| self.tabs[self.active].note.text.as_str());
-        let tab = Tab::new(self.vault.create(name, content)?);
+        let path = new_path(name)?;
+        self.ensure_available(&path)?;
+        let current = self.tabs.get(self.active);
+        let note = self.vault.create_with(path, |vault, path| {
+            if !copy {
+                return Ok(String::new());
+            }
+            let tab = current.ok_or_else(|| io::Error::other("No note to copy."))?;
+            let text = crate::images::recovered_text(tab, vault, path)?;
+            Ok(tab.note.encode(&text).into_owned())
+        })?;
+        let tab = Tab::new(note);
         if copy {
             self.tabs[self.active] = tab;
         } else {
@@ -181,14 +193,26 @@ impl Workspace {
         Ok(())
     }
 
+    fn ensure_available(&self, path: &Path) -> io::Result<()> {
+        if self.tabs.iter().any(|tab| {
+            let key = tab.key();
+            key == path
+                || (cfg!(any(target_os = "macos", windows))
+                    && key.to_string_lossy().to_lowercase()
+                        == path.to_string_lossy().to_lowercase()
+                    && !self.vault.root.join(&key).exists())
+        }) {
+            return Err(io::Error::other("A note with that name is already open."));
+        }
+        Ok(())
+    }
+
     pub fn rename(&mut self, path: &Path, name: &str) -> io::Result<()> {
         let next = renamed_path(path, name)?;
         if next == path {
             return Ok(());
         }
-        if self.tabs.iter().any(|tab| tab.key() == next) {
-            return Err(io::Error::other("A note with that name is already open."));
-        }
+        self.ensure_available(&next)?;
         let open = self.tabs.iter_mut().find(|tab| tab.key() == path);
         if path.is_absolute() {
             let tab = open.ok_or_else(|| io::Error::other("This file is no longer open."))?;
@@ -231,12 +255,28 @@ impl Workspace {
         Ok(())
     }
 
+    // Keep writing independent drafts after a conflict. Leave the active
+    // buffer alone until the current frame's input has been delivered.
+    pub fn flush_on_close(&mut self) -> Option<usize> {
+        for tab in &mut self.tabs {
+            // A previous pass may already have reported the conflict.
+            if tab.save_error.is_none() {
+                let _ = tab.save(&self.vault);
+            }
+        }
+        self.tabs.iter().position(Tab::dirty)
+    }
+
     pub fn save_all(&mut self) -> io::Result<()> {
+        let mut failure = None;
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if let Err(error) = tab.save(&self.vault) {
-                self.active = index;
-                return Err(error);
+                failure.get_or_insert((index, error));
             }
+        }
+        if let Some((index, error)) = failure {
+            self.active = index;
+            return Err(error);
         }
         Ok(())
     }
@@ -440,5 +480,86 @@ mod tests {
             "outside edit"
         );
         ws.save_all().unwrap();
+    }
+
+    #[test]
+    fn missing_notes_still_reserve_their_paths_for_creation_copy_and_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+        ws.create("Old", false).unwrap();
+        ws.tabs[0].note.text = "old draft".into();
+        ws.tabs[0].changed();
+        let path = root.path().join("Old.md");
+        fs::remove_file(&path).unwrap();
+        ws.vault.refresh().unwrap();
+        ws.create("New", false).unwrap();
+        ws.tabs[1].note.text = "other draft".into();
+        ws.tabs[1].changed();
+        assert!(ws.create(" Old ", false).is_err());
+        assert!(ws.create("Old.md", true).is_err());
+        assert!(ws.rename(Path::new("New.md"), "Old").is_err());
+        assert!(ws.save_all().is_err());
+        assert!(!path.exists());
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tabs[0].note.text, "old draft");
+        assert!(ws.tabs[0].dirty());
+        assert_eq!(
+            fs::read_to_string(root.path().join("New.md")).unwrap(),
+            "other draft"
+        );
+    }
+
+    #[test]
+    fn recovery_rebases_local_images_without_changing_literals_or_disk_format() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+        let text = concat!(
+            "\u{feff}![a](Attachments/pic.png \"caption\")\r\n",
+            "![[Attachments/pic.png|alias]] ![alt][ref]\r\n",
+            "![a [nested](https://example.org)](Attachments/pic.png)\r\n",
+            "\r\n[ref]: <a b.jpg>\r\n\r\n",
+            "`![ignore](Attachments/pic.png)` ![remote](https://example.org/a.png)\r\n"
+        );
+        let note = ws.vault.create("Old notes/One", Some(text)).unwrap();
+        let dir = root.path().join("Old notes");
+        fs::create_dir(dir.join("Attachments")).unwrap();
+        fs::write(dir.join("Attachments/pic.png"), "test").unwrap();
+        fs::write(dir.join("a b.jpg"), "test").unwrap();
+        ws.open(&note.path).unwrap();
+        fs::remove_file(dir.join("One.md")).unwrap();
+        ws.create("Recovered/Two", true).unwrap();
+        let raw = fs::read_to_string(root.path().join("Recovered/Two.md")).unwrap();
+        assert_eq!(
+            raw,
+            text.replacen("(Attachments/", "(../Old%20notes/Attachments/", 2)
+                .replace("[[Attachments/", "[[../Old notes/Attachments/")
+                .replace("<a b.jpg>", "<../Old%20notes/a%20b.jpg>")
+        );
+        assert!(!root.path().join("Recovered/Attachments").exists());
+    }
+
+    #[test]
+    fn recovery_imports_only_referenced_external_images_and_deduplicates_them() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+        let file = outside.path().join("One.md");
+        let text = "![a](a.png) ![[a.png]] ![missing](absent.png)\n\n```\n![x](b.png)\n```";
+        let image = include_bytes!("../assets/icon-128.png");
+        fs::write(outside.path().join("a.png"), image).unwrap();
+        fs::write(outside.path().join("b.png"), image).unwrap();
+        fs::write(&file, text).unwrap();
+        ws.open_file(&file).unwrap();
+        fs::write(root.path().join("Taken.md"), "unchanged").unwrap();
+        assert!(ws.create("Taken", true).is_err());
+        assert!(!root.path().join("Attachments").exists());
+        ws.create("Backup/Two", true).unwrap();
+        let mut files = fs::read_dir(root.path().join("Backup/Attachments")).unwrap();
+        let copy = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        assert_eq!(fs::read(copy.path()).unwrap(), image);
+        let target = format!("Attachments/{}", copy.file_name().to_string_lossy());
+        assert_eq!(ws.tabs[0].note.text, text.replace("a.png", &target));
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
     }
 }

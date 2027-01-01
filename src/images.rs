@@ -1,5 +1,8 @@
 //! Only local, explicitly supported raster images are decoded. Keep originals
 //! in the vault, and downsample just the displayed copy.
+mod recovery;
+pub use recovery::recovered_text;
+
 use std::{
     fs::File,
     io::{self, Cursor, Read},

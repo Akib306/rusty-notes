@@ -490,6 +490,121 @@ fn editor_timings() {
 }
 
 #[test]
+fn scrolling_to_the_end_keeps_decorations_aligned_and_bounds_table_drawing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(Vault::open(root.path()).unwrap());
+    ws.create("Scroll", false).unwrap();
+    let tab = &mut ws.tabs[0];
+    let ctx = Context::default();
+    crate::ui::configure(&ctx);
+    let mut editor = Editor::default();
+    let prefix = "日本語 🌍 ".repeat(100);
+    tab.note.text = format!(
+        "{prefix}\n\n| A | B |\n|---|---|\n{}\n---\n\n<aside>\nLast callout\n</aside>\n\n```rust\nlast block\n```\n",
+        "| 日 | 2 |\n".repeat(500)
+    );
+    for width in [420.0, 700.0] {
+        let mut scroll = |offset| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .vertical_scroll_offset(offset)
+                        .show(ui, |ui| {
+                            editor.show(ui, tab, &ws.vault);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let top = scroll(0.0);
+        let has_copy = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Copy"))
+        };
+        assert!(!has_copy(&top));
+        let height = top
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().contains("Last callout") => {
+                    Some(t.galley.size().y)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let bottom = scroll(height - 395.0);
+        assert!(has_copy(&bottom));
+        let painted = bottom
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Vec(v) => Some(v.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert!((5..40).contains(&painted), "{painted} background shapes");
+        assert_eq!(editor.grids.len(), 1);
+    }
+}
+
+#[test]
+fn leaving_a_final_fence_only_adds_a_newline_when_typing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+    for (i, fence) in ["```", "~~~~"].into_iter().enumerate() {
+        ws.create(&format!("Fence {i}"), false).unwrap();
+        let tab = &mut ws.tabs[ws.active];
+        let original = format!("{fence}\n世界\n{fence}");
+        tab.note.text = original.clone();
+        let ctx = Context::default();
+        let mut editor = Editor {
+            focus: true,
+            ..Default::default()
+        };
+        let mut saved = state(&ctx, tab);
+        saved
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(fence.len() + 2))));
+        saved.store(&ctx, editor_id(tab.id));
+        render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(tab.note.text, original);
+        assert!(!tab.dirty());
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Text("After".into())],
+        );
+        assert_eq!(tab.note.text, format!("{original}\nAfter"));
+        assert!(tab.dirty());
+    }
+}
+
+#[test]
 fn third_backtick_places_cursor_inside_a_complete_block() {
     let dir = tempfile::tempdir().unwrap();
     let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
@@ -786,6 +901,47 @@ fn click(
         vec![Event::PointerMoved(pos), button(true)],
     );
     render(ctx, editor, tab, vault, vec![button(false)]).1
+}
+
+#[test]
+fn folded_groups_follow_their_note_through_unrelated_edits_and_reparses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::new(Vault::open(dir.path()).unwrap());
+    ws.create("Groups", false).unwrap();
+    let tab = &mut ws.tabs[0];
+    tab.note.text =
+        "before\n\n> [!toggle] Title\n  hidden\n\n> [!toggle] Title\n  visible\n\nafter".into();
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    let (shape, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+    let pos = shape.pos
+        + shape
+            .galley
+            .pos_from_cursor(CCursor::new(8))
+            .center()
+            .to_vec2()
+        + egui::vec2(3., 0.);
+    click(&ctx, &mut editor, tab, &ws.vault, pos);
+    for index in [0, tab.note.text.chars().count()] {
+        let mut saved = state(&ctx, tab);
+        saved
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(index))));
+        saved.store(&ctx, editor_id(tab.id));
+        editor.focus = true;
+        render(
+            &ctx,
+            &mut editor,
+            tab,
+            &ws.vault,
+            vec![Event::Text("日".into())],
+        );
+        editor.reset();
+        let (shape, _) = render(&ctx, &mut editor, tab, &ws.vault, vec![]);
+        assert!(!shape.galley.text().contains("hidden"));
+        assert!(shape.galley.text().contains("visible"));
+        assert!(tab.note.text.contains("hidden"));
+    }
 }
 
 #[test]

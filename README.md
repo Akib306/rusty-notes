@@ -69,7 +69,8 @@ scripts or fetches remote content.
   with `> ` also render as quotes.
 - Type `>` and Space to make a toggle. Rusty Notes saves it with
   `> [!toggle]` on the title line. Indent each child below the title with
-  Tab or two spaces. Click the arrow to fold or unfold the group.
+  Tab or two spaces. Click the arrow to fold or unfold the group. Unchanged
+  groups stay folded while you edit other lines or switch between open notes.
 - Wrap a callout in `<aside>` and `</aside>` on separate lines. The same
   works with `<callout>` and `</callout>`. The body can contain Markdown.
 
@@ -99,6 +100,8 @@ the header. Press Down Arrow from the last code line to move past the fence.
 Pasted text and **Source** keep literal backticks. To wrap a selection, click
 **Code block**. Lines wrap to the editor width. **Copy** copies just the code.
 Unknown languages render as plain code.
+If the file ends at the closing fence, moving past it leaves the file
+unchanged until you type on the new line.
 
 Use **Insert image**, drop a PNG or JPEG into an open note, or paste an image
 with ⌘V. Rusty Notes stores a copy in an `Attachments` folder next to the note.
@@ -128,6 +131,8 @@ Click a local link to select its target in the sidebar.
 
 Include a folder when filenames are ambiguous. Note links stay inside the vault.
 Fragments such as `#section` open the file without scrolling to that heading.
+Names with dots such as `[[Project.dev]]` stay local. Include `https://` or
+`http://` to open a website from a wiki link.
 
 ## Shortcuts
 
@@ -145,12 +150,21 @@ Hold Command with each key.
 | S | Save pending edits |
 | W | Close the active note |
 
-The formatting toolbar shows the word count and save status. Click the save
-icon to save immediately. The editor saves after 650 ms without typing and
-flushes pending changes when you close a note, switch vaults or quit. If the file changed on disk, the editor
-keeps your draft open. **Save a copy** writes it under a new name. **Reload
-from disk** asks before discarding edits. Refresh rescans names and image previews. To see
-an external edit in a saved note, close and reopen it.
+Formatting shortcuts apply while the editor has focus. You can also select
+text and click the toolbar to format the selection.
+
+The toolbar shows the word count and save status. Click the save icon to
+save immediately. The editor saves after 650 ms without typing and flushes
+pending changes when you close a note, switch vaults or quit. Saving keeps
+Finder tags on macOS. If a file changes on disk or another Rusty Notes window
+is saving it, your draft stays open. Use **Retry** after the other save finishes.
+
+**Save a copy** writes the draft under a new name. When you choose a different
+folder, the copy uses relative paths to existing images in the vault. For
+outside notes, Rusty Notes imports referenced local PNG and JPEG images into
+the copy's `Attachments` folder, reusing identical files. **Reload from disk**
+asks before discarding that note's edits. Refresh rescans names and image
+previews. To see an external edit in a saved note, close and reopen it.
 
 ## Build and run
 
@@ -198,6 +212,11 @@ The timings exclude disk access, editor layout and GPU rendering.
 Run `cargo test --locked --release editor_timings -- --ignored --nocapture`
 to measure warm editor frames in Live and Source on an 87,600-byte note.
 The test reports seven batches of 30 frames without disk access or GPU drawing.
+
+Run `cargo test --locked --release decoration_timings -- --ignored --nocapture`
+to measure Live rendering on large notes with code blocks, callouts, dividers,
+tables and plain text. Each case reports the median of five unchanged frames
+and five single-character edits in a 700 × 490 point window.
 
 Inter is bundled under the [SIL Open Font License](assets/fonts/OFL.txt).
 Toolbar icons come from [Phosphor](https://phosphoricons.com/) via
